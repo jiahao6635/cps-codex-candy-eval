@@ -10,13 +10,12 @@ use gateway_plugin_sdk::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
 // 为模型执行、评分和状态保存预留时间，保持小于管理页面桥的 180 秒期限
 pub const MANAGEMENT_TIMEOUT_MS: u64 = 170_000;
 const LEGACY_SLOTS: usize = 64;
 const SLOTS: usize = 1200;
 const GROUP_TARGET: usize = 20;
-const MAX_PARALLEL: usize = 4;
 pub(crate) fn fault(message: impl Into<String>) -> PluginFault {
     PluginFault::new(ErrorCode::InvalidInput, message)
 }
@@ -30,7 +29,6 @@ struct Service {
     engine: engine::Engine,
     lock: Mutex<()>,
     slots: Vec<Mutex<()>>,
-    parallel: Semaphore,
 }
 pub fn plugin() -> Result<ComposedPlugin, Box<dyn std::error::Error>> {
     let engine = engine::Engine::bundled()?;
@@ -38,7 +36,6 @@ pub fn plugin() -> Result<ComposedPlugin, Box<dyn std::error::Error>> {
         engine,
         lock: Mutex::new(()),
         slots: (0..SLOTS).map(|_| Mutex::new(())).collect(),
-        parallel: Semaphore::new(MAX_PARALLEL),
     }))?)
 }
 fn build(service: Arc<Service>) -> Result<ComposedPlugin, AuthorError> {
@@ -51,6 +48,7 @@ fn build(service: Arc<Service>) -> Result<ComposedPlugin, AuthorError> {
             ("POST", "api/run"),
             ("POST", "api/start"),
             ("POST", "api/step"),
+            ("POST", "api/steps"),
             ("POST", "api/stop"),
         ]
         .into_iter()
@@ -134,6 +132,11 @@ struct Identity {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Batch {
+    runs: Vec<Identity>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HistoryPage {
     cursor: usize,
 }
@@ -213,7 +216,12 @@ fn history_summary(mut run: Value) -> Value {
     run
 }
 async fn dispatch(s: &Service, c: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault> {
-    if !c.request.query.is_empty() || c.payload.len() > 8192 {
+    let max_payload = if c.request.path == "api/steps" {
+        128 * 1024
+    } else {
+        8192
+    };
+    if !c.request.query.is_empty() || c.payload.len() > max_payload {
         return Err(fault("请求超限或包含未支持的查询参数"));
     }
     let h = &c.host;
@@ -346,135 +354,164 @@ async fn dispatch(s: &Service, c: &TypedCall<ManagementRequest>) -> Result<Value
             Ok(json!({"run":r}))
         }
         ("POST", "api/step") | ("POST", "api/stop") => {
-            let q: Identity = input(c)?;
-            if q.slot >= SLOTS {
-                return Err(fault("历史槽位无效"));
+            step(s, h, input(c)?, c.request.path == "api/stop").await
+        }
+        ("POST", "api/steps") => {
+            let batch: Batch = input(c)?;
+            if batch.runs.is_empty() || batch.runs.len() > SLOTS {
+                return Err(fault("测试账号数量无效"));
             }
-            let _guard = s.slots[q.slot].try_lock().map_err(|_| {
-                PluginFault::new(ErrorCode::Conflict, "此轮测试正在执行，请稍后重试")
-            })?;
-            let (mut r, mut version) = host::read(h, q.slot)
-                .await?
-                .ok_or_else(|| fault("历史记录不存在"))?;
-            if r["id"] != q.id {
-                return Err(fault("此历史记录已被覆盖"));
-            }
-            if c.request.path == "api/stop" {
-                if r["status"] != "completed" {
-                    r["status"] = json!("stopped");
-                    host::write(h, q.slot, &r, Some(version)).await?
-                }
-                return Ok(json!({"run":r}));
-            }
-            if r["status"] != "ready" {
-                return Err(fault(
-                    "测试不在可继续状态；中断的请求需停止后重新创建，以避免重复计费",
-                ));
-            }
-            let _permit = s.parallel.try_acquire().map_err(|_| {
-                PluginFault::new(ErrorCode::Capacity, "并发测试已达上限，请稍后重试")
-            })?;
-            let account = host::auth(
-                h,
-                "host.auth.get_runtime",
-                json!({"account_id":r["account_id"]}),
-            )
-            .await?;
-            if account["enabled"] != true
-                || account["provider_id"] != "openai"
-                || r["identity"]
-                    != json!([
-                        account["authentication_kind"],
-                        account["upstream_user_id"],
-                        account["upstream_account_id"]
-                    ])
-                || ((account["upstream_user_id"].is_null()
-                    && account["upstream_account_id"].is_null())
-                    && r["credential_revision"] != account["credential_revision"])
-            {
-                return Err(fault("账号已停用或身份发生变化，请新建测试"));
-            }
-            let index = r["attempts"]
-                .as_array()
-                .ok_or_else(|| fault("历史记录格式错误"))?
-                .len();
-            let job = r["jobs"][index].clone();
-            if job.is_null() {
-                return Err(fault("测试题目不存在"));
-            }
-            let body=s.engine.query(json!({"op":"request","account":r["account_id"],"model":r["model"],"effort":if r["kind"]=="fingerprint" {json!("none")}else{r["effort"].clone()},"job":job})).await?;
-            r["status"] = json!("running");
-            host::write(h, q.slot, &r, Some(version)).await?;
-            version = host::read(h, q.slot)
-                .await?
-                .ok_or_else(|| fault("状态消失"))?
-                .1;
-            let began = now();
-            let result = host::execute(h, &r, body).await;
-            let mut attempt =
-                json!({"index":index,"duration_ms":now()-began,"answer":"","status":"failed"});
-            match result {
-                Ok((id, Ok(out))) => {
-                    attempt["request_id"] = json!(id);
-                    attempt["response_id"] = out.response_id;
-                    attempt["usage"] = out.usage;
-                    let limit = match r["kind"].as_str() {
-                        Some("candy") => 8192,
-                        Some("fingerprint") => 64000,
-                        _ => 262144,
-                    };
-                    if out.text.len() > limit {
-                        attempt["error"] = json!("回答超过保存上限；不参与评分")
-                    } else {
-                        attempt["answer"] = json!(out.text);
-                        attempt["status"] = json!("completed")
+            let results =
+                futures_util::future::join_all(batch.runs.into_iter().map(|q| async move {
+                    let id = q.id.clone();
+                    match step(s, h, q, false).await {
+                        Ok(v) => json!({"id":id,"status":v["run"]["status"]}),
+                        Err(e) => json!({"id":id,"error":e.message}),
                     }
-                }
-                Ok((id, Err(e))) => {
-                    attempt["request_id"] = json!(id);
-                    attempt["error"] = json!(e.message.chars().take(400).collect::<String>())
-                }
-                Err(e) => attempt["error"] = json!(e.message.chars().take(400).collect::<String>()),
-            }
-            if r["kind"] == "candy" && attempt["status"] == "completed" {
-                let result=s.engine.query(json!({"op":"score","kind":"candy","jobs":[job],"answers":[attempt["answer"]]})).await?;
-                attempt["correct"] = result["correct"].clone();
-            }
-            r["attempts"].as_array_mut().unwrap().push(attempt);
-            let complete = index + 1 == r["jobs"].as_array().unwrap().len();
-            r["status"] = json!(if complete { "completed" } else { "ready" });
-            if complete {
-                let answers = r["attempts"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|a| a["answer"].clone())
-                    .collect::<Vec<_>>();
-                if r["kind"] == "candy" {
-                    let attempts = r["attempts"].as_array().unwrap();
-                    r["report"] = json!({"correct":attempts.iter().filter(|a|a["correct"]==true).count(),"valid":attempts.iter().filter(|a|a["status"]=="completed").count(),"total":attempts.len()});
-                } else {
-                    r["report"]=match s.engine.query(json!({"op":"score","kind":r["kind"],"jobs":r["jobs"],"answers":answers})).await {Ok(v)=>v,Err(e)=>json!({"error":e.message})};
-                }
-            }
-            if serde_json::to_vec(&r)
-                .map_err(|_| fault("状态编码失败"))?
-                .len()
-                > 250 * 1024
-            {
-                r["report"] =
-                    json!({"error":"结果超过 CPS 单条状态上限；回答原文未保存，请查看请求日志"});
-                for a in r["attempts"].as_array_mut().unwrap() {
-                    a["answer"] = json!("");
-                    a["storage_note"] = json!("原文超过状态存储限制");
-                }
-            }
-            host::write(h, q.slot, &r, Some(version)).await?;
-            Ok(json!({"run":r}))
+                }))
+                .await;
+            Ok(json!({"results":results}))
         }
         _ => Err(fault("接口不存在")),
     }
 }
+async fn step(
+    s: &Service,
+    h: &gateway_plugin_sdk::client::HostClient,
+    q: Identity,
+    stop: bool,
+) -> Result<Value, PluginFault> {
+    if q.slot >= SLOTS {
+        return Err(fault("历史槽位无效"));
+    }
+    let _guard = s.slots[q.slot]
+        .try_lock()
+        .map_err(|_| PluginFault::new(ErrorCode::Conflict, "此轮测试正在执行，请稍后重试"))?;
+    let (mut r, mut version) = host::read(h, q.slot)
+        .await?
+        .ok_or_else(|| fault("历史记录不存在"))?;
+    if r["id"] != q.id {
+        return Err(fault("此历史记录已被覆盖"));
+    }
+    if stop {
+        if r["status"] != "completed" {
+            r["status"] = json!("stopped");
+            host::write(h, q.slot, &r, Some(version)).await?
+        }
+        return Ok(json!({"run":r}));
+    }
+    if r["status"] != "ready" {
+        return Err(fault(
+            "测试不在可继续状态；中断的请求需停止后重新创建，以避免重复计费",
+        ));
+    }
+    let account = host::auth(
+        h,
+        "host.auth.get_runtime",
+        json!({"account_id":r["account_id"]}),
+    )
+    .await?;
+    if account["enabled"] != true
+        || account["provider_id"] != "openai"
+        || r["identity"]
+            != json!([
+                account["authentication_kind"],
+                account["upstream_user_id"],
+                account["upstream_account_id"]
+            ])
+        || ((account["upstream_user_id"].is_null() && account["upstream_account_id"].is_null())
+            && r["credential_revision"] != account["credential_revision"])
+    {
+        return Err(fault("账号已停用或身份发生变化，请新建测试"));
+    }
+    let index = r["attempts"]
+        .as_array()
+        .ok_or_else(|| fault("历史记录格式错误"))?
+        .len();
+    let job = r["jobs"][index].clone();
+    if job.is_null() {
+        return Err(fault("测试题目不存在"));
+    }
+    let body=s.engine.query(json!({"op":"request","account":r["account_id"],"model":r["model"],"effort":if r["kind"]=="fingerprint" {json!("none")}else{r["effort"].clone()},"job":job})).await?;
+    r["status"] = json!("running");
+    host::write(h, q.slot, &r, Some(version)).await?;
+    version = host::read(h, q.slot)
+        .await?
+        .ok_or_else(|| fault("状态消失"))?
+        .1;
+    let began = now();
+    let result = host::execute(h, &r, body).await;
+    let mut attempt =
+        json!({"index":index,"duration_ms":now()-began,"answer":"","status":"failed"});
+    match result {
+        Ok((id, Ok(out))) => {
+            attempt["request_id"] = json!(id);
+            attempt["response_id"] = out.response_id;
+            attempt["usage"] = out.usage;
+            let limit = match r["kind"].as_str() {
+                Some("candy") => 8192,
+                Some("fingerprint") => 64000,
+                _ => 262144,
+            };
+            if out.text.len() > limit {
+                attempt["error"] = json!("回答超过保存上限；不参与评分")
+            } else {
+                attempt["answer"] = json!(out.text);
+                attempt["status"] = json!("completed")
+            }
+        }
+        Ok((id, Err(e))) => {
+            attempt["request_id"] = json!(id);
+            attempt["error"] = json!(e.message.chars().take(400).collect::<String>())
+        }
+        Err(e) => attempt["error"] = json!(e.message.chars().take(400).collect::<String>()),
+    }
+    if r["kind"] == "candy" && attempt["status"] == "completed" {
+        let result = s
+            .engine
+            .query(json!({"op":"score","kind":"candy","jobs":[job],"answers":[attempt["answer"]]}))
+            .await?;
+        attempt["correct"] = result["correct"].clone();
+    }
+    r["attempts"].as_array_mut().unwrap().push(attempt);
+    let complete = index + 1 == r["jobs"].as_array().unwrap().len();
+    r["status"] = json!(if complete { "completed" } else { "ready" });
+    if complete {
+        let answers = r["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["answer"].clone())
+            .collect::<Vec<_>>();
+        if r["kind"] == "candy" {
+            let attempts = r["attempts"].as_array().unwrap();
+            r["report"] = json!({"correct":attempts.iter().filter(|a|a["correct"]==true).count(),"valid":attempts.iter().filter(|a|a["status"]=="completed").count(),"total":attempts.len()});
+        } else {
+            r["report"] = match s
+                .engine
+                .query(json!({"op":"score","kind":r["kind"],"jobs":r["jobs"],"answers":answers}))
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => json!({"error":e.message}),
+            };
+        }
+    }
+    if serde_json::to_vec(&r)
+        .map_err(|_| fault("状态编码失败"))?
+        .len()
+        > 250 * 1024
+    {
+        r["report"] = json!({"error":"结果超过 CPS 单条状态上限；回答原文未保存，请查看请求日志"});
+        for a in r["attempts"].as_array_mut().unwrap() {
+            a["answer"] = json!("");
+            a["storage_note"] = json!("原文超过状态存储限制");
+        }
+    }
+    host::write(h, q.slot, &r, Some(version)).await?;
+    Ok(json!({"run":r}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -348,24 +348,31 @@ async function startAccounts(ids) {
   if(!ids.length)throw Error('请至少选择一个账号')
   if(!$('key').value || !$('model').value)throw Error('请选择 Client Key 和模型')
   const query={kind:$('kind').value,key_id:$('key').value,model:$('model').value,effort:$('effort').value,variant:$('variant').value,runs:Number($('runs').value)}
-  const concurrency=Number($('concurrency').value)
-  if(!Number.isInteger(concurrency) || concurrency<1 || concurrency>4)throw Error('账号并发数必须为 1 到 4')
   await perform(async()=>{
-    let next=0,firstError=null
-    async function worker(){
-      while(!paused && next<ids.length){
-        const index=next++,account_id=ids[index],a=accounts.find(a=>a.id===account_id)
-        try{
-          if(!a || !selectable(a))throw Error('账号已停用或不存在，请刷新列表')
-          setActivity({accountId:account_id,name:accountTitle(a),kind:query.kind,accountIndex:index+1,accountTotal:ids.length,phase:'正在准备测试'})
-          const {run}=await api('start',{...query,account_id})
-          if(paused)await queueHistory()
-          else await drive(run,index+1,ids.length)
-        }catch(e){firstError ||= e;paused=true}
-        finally{setActivity(null,account_id)}
-      }
+    let firstError=null
+    const prepared=await Promise.all(ids.map(async(account_id,index)=>{
+      const a=accounts.find(a=>a.id===account_id)
+      try {
+        if(!a || !selectable(a))throw Error('账号已停用或不存在，请刷新列表')
+        setActivity({accountId:account_id,name:accountTitle(a),kind:query.kind,accountIndex:index+1,accountTotal:ids.length,phase:'正在准备测试'})
+        return (await api('start',{...query,account_id})).run
+      } catch(e) {firstError ||= e;setActivity(null,account_id);return null}
+    }))
+    let pending=prepared.filter(Boolean)
+    if(paused)await queueHistory()
+    while(pending.length && !paused){
+      for(const run of pending)setActivity({accountId:run.account_id,name:accountTitle(runAccount(run)),kind:run.kind,question:run.attempts.length+1,questions:run.jobs.length,accountIndex:ids.indexOf(run.account_id)+1,accountTotal:ids.length,phase:'等待模型返回'})
+      const {results}=await api('steps',{runs:pending.map(({id,slot})=>({id,slot}))})
+      const byId=new Map(results.map(result=>[result.id,result]))
+      pending=pending.filter(run=>{
+        const result=byId.get(run.id)
+        if(!result || result.error){firstError ||= Error(result?.error || '批量结果缺失');setActivity(null,run.account_id);return false}
+        run.attempts.push({});run.status=result.status
+        if(run.status!=='ready'){setActivity(null,run.account_id);return false}
+        return true
+      })
+      await queueHistory()
     }
-    await Promise.all(Array.from({length:Math.min(concurrency,ids.length)},()=>worker()))
     if(firstError)throw firstError
   })
 }

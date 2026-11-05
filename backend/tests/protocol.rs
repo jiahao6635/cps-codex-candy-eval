@@ -332,9 +332,9 @@ fn start() -> Value {
     json!({"account_id":"a","key_id":"k","model":"test-model","kind":"candy","effort":"low","variant":"original","runs":1})
 }
 #[tokio::test]
-async fn parallel_accounts_are_bounded_and_duplicate_step_is_rejected() {
+async fn parallel_accounts_are_unbounded_and_duplicate_step_is_rejected() {
     let mut h = Harness::new(WireMode::Json).await;
-    for name in ["b", "c", "d", "e"] {
+    for name in ["b", "c", "d", "e", "f", "g", "h", "i", "j"] {
         let mut a = account();
         a["account_id"] = json!(name);
         a["upstream_user_id"] = json!(format!("user-{name}"));
@@ -342,21 +342,20 @@ async fn parallel_accounts_are_bounded_and_duplicate_step_is_rejected() {
         h.accounts.push(a);
     }
     let mut identities = Vec::new();
-    for name in ["a", "b", "c", "d", "e"] {
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
         let mut request = start();
         request["account_id"] = json!(name);
         let (status, response) = h.api("api/start", Some(request)).await;
         assert_eq!(status, 200);
         identities.push(json!({"id":response["run"]["id"],"slot":response["run"]["slot"]}));
     }
-    for id in &identities {
-        h.send_call("api/step", Some(id.clone())).await;
-    }
+    h.send_call("api/steps", Some(json!({"runs":identities})))
+        .await;
     h.send_call("api/step", Some(identities[0].clone())).await;
     let mut pending = Vec::new();
     let mut results = BTreeMap::new();
     let mut released = false;
-    while results.len() < 6 {
+    while results.len() < 2 {
         let frame = tokio::time::timeout(std::time::Duration::from_secs(20), read_frame(&mut h.io))
             .await
             .unwrap()
@@ -398,7 +397,7 @@ async fn parallel_accounts_are_bounded_and_duplicate_step_is_rejected() {
             }
             _ => panic!("unexpected protocol message"),
         }
-        if !released && pending.len() == 4 && results.len() == 2 {
+        if !released && pending.len() == 10 && results.len() == 1 {
             released = true;
             for (id, _) in &pending {
                 write_frame(
@@ -418,7 +417,7 @@ async fn parallel_accounts_are_bounded_and_duplicate_step_is_rejected() {
     }
     assert!(
         released,
-        "four accounts must reach the model before any is released"
+        "ten accounts must reach the model before any is released"
     );
     assert_eq!(
         pending
@@ -426,20 +425,20 @@ async fn parallel_accounts_are_bounded_and_duplicate_step_is_rejected() {
             .map(|(_, id)| id)
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
-        4
+        10
     );
-    assert_eq!(results.values().filter(|(s, _)| *s == 200).count(), 4);
+    assert_eq!(results.values().filter(|(s, _)| *s == 200).count(), 1);
     assert_eq!(results.values().filter(|(s, _)| *s == 409).count(), 1);
-    assert_eq!(
-        results
-            .values()
-            .filter(|(s, b)| *s == 400 && b["error"]["code"] == "capacity")
-            .count(),
-        1
-    );
     for (_, (status, body)) in results {
         if status == 200 {
-            assert_eq!(body["run"]["attempts"].as_array().unwrap().len(), 1);
+            assert_eq!(body["results"].as_array().unwrap().len(), 10);
+            assert!(
+                body["results"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r["status"] == "completed")
+            );
         }
     }
 }

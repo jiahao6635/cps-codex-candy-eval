@@ -62,10 +62,16 @@ await page.addInitScript(()=>{
    if(!a?.enabled){status=400;out={error:{message:'账号不可测试'}}}
    else{const run={...data,id:crypto.randomUUID(),slot:runs.length,created_at:Date.now(),account_name:a.name,account_email:a.email,account_plan:a.plan,jobs:Array(data.kind==='fingerprint'?3:data.kind==='candy'?data.runs:1).fill({}),attempts:[],status:'ready'};runs.unshift(run);out={run}}
   }
+  if(path==='steps'){
+   const results=await Promise.all(data.runs.map(async identity=>{
+    try{const response=await window.codexProxyPlugin.request({path:'api/step',body:JSON.stringify(identity)});const body=JSON.parse(new TextDecoder().decode(response.body));return {id:identity.id,status:body.run.status}}catch(e){return {id:identity.id,error:e.message}}
+   }))
+   out={results};runs=JSON.parse(localStorage.getItem('runs'))
+  }
   if(path==='step'){
    fixture.activeSteps++;fixture.maxActiveSteps=Math.max(fixture.maxActiveSteps,fixture.activeSteps)
    if(window.fixture.holdAllSteps)await new Promise(resolve=>window.fixture.releaseSteps.push(resolve))
-   if(window.fixture.holdStep)await new Promise(resolve=>{window.fixture.releaseStep=()=>{window.fixture.holdStep=false;resolve()}})
+   if(window.fixture.holdStep){window.fixture.holdStep=false;await new Promise(resolve=>{window.fixture.releaseStep=resolve})}
    await new Promise(resolve=>setTimeout(resolve,150))
    fixture.activeSteps--
    if(window.fixture.failStep){window.fixture.failStep=false;throw Error('模拟请求中断')}
@@ -153,7 +159,6 @@ try{
  await page.locator('#account-search').fill('us-');await page.locator('#all').check()
  assert.equal(await page.locator('.select-account:checked').count(),2)
  await page.locator('#account-search').fill('');assert.match(await page.locator('#selected-count').textContent(),/2/)
- await page.locator('#concurrency').selectOption('1')
  await page.locator('#runs').fill('2');await page.evaluate(()=>{fixture.holdStep=true});await page.locator('#start').click()
  await page.waitForFunction(()=>typeof fixture.releaseStep==='function')
  assert.equal(await page.locator('#progress-spinner').isVisible(),true)
@@ -161,7 +166,7 @@ try{
  assert.match(await page.locator('#progress-detail').textContent(),/账号 1\/2/)
  assert.equal(await page.locator('#start').getAttribute('aria-busy'),'true')
  assert.equal(await account('account-us-east').locator('.test-account').getAttribute('aria-busy'),'true')
- assert.equal(await account('account-us-west').locator('.test-account').getAttribute('aria-busy'),'false')
+ assert.equal(await account('account-us-west').locator('.test-account').getAttribute('aria-busy'),'true')
  assert.equal(await page.locator('#kind').isDisabled(),true)
  assert.equal(await page.locator('#account-search').isEnabled(),true)
  assert.equal(await account('account-us-east').locator('.run[open]').count(),1,'Running tests must leave expanded history readable')
@@ -299,42 +304,42 @@ try{
  await page.setViewportSize({width:900,height:1000})
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false)
  assert.equal(await account('account-us-east').locator('.result-mark').count(),20)
- // Hold two requests concurrently, pause before the queued third account starts, then let both finish.
+ // Hold all selected accounts concurrently and pause after their current questions.
  await page.reload();await ready()
- await page.locator('#concurrency').selectOption('2');await page.locator('#runs').fill('1')
+ await page.locator('#runs').fill('1')
  for(const id of ['account-us-east','account-us-west','account-pending'])await account(id).locator('.select-account').check()
  await page.evaluate(()=>{fixture.holdAllSteps=true})
  await page.locator('#start').click()
- await page.waitForFunction(()=>fixture.releaseSteps.length===2)
- assert.equal(await page.locator('.account.is-running').count(),2)
- assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start').length),2)
- assert.match(await page.locator('#progress').textContent(),/并行 2 个账号/)
+ await page.waitForFunction(()=>fixture.releaseSteps.length===3)
+ assert.equal(await page.locator('.account.is-running').count(),3)
+ assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start').length),3)
+ assert.match(await page.locator('#progress').textContent(),/并行 3 个账号/)
  await page.locator('#pause').click()
  await page.evaluate(()=>{fixture.holdAllSteps=false;fixture.releaseSteps.forEach(fn=>fn())})
  await page.getByText('已暂停，可在历史记录中继续',{exact:true}).waitFor()
- assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start').length),2,'Pause must not start a queued account')
+ assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start').length),3,'All selected accounts must start')
  assert.equal(await page.locator('.account.is-running').count(),0)
- assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='step').length),2)
+ assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='step').length),3)
  await page.reload();await ready()
- await page.locator('#concurrency').selectOption('2');await page.locator('#runs').fill('1')
+ await page.locator('#runs').fill('1')
  for(const id of ['account-us-east','account-us-west','account-pending'])await account(id).locator('.select-account').check()
  await page.locator('#start').click();await done()
- assert.equal(await page.evaluate(()=>fixture.maxActiveSteps),2)
+ assert.equal(await page.evaluate(()=>fixture.maxActiveSteps),3)
  assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='step').length),3)
  for(const id of ['account-us-east','account-us-west','account-pending'])assert.match(await account(id).locator('.recent').textContent(),/正确 1\/1/)
- // A failed request stops the queue, but keeps the page locked until the other in-flight request settles.
+ // A failed request keeps the page locked until all other in-flight requests settle.
  await page.reload();await ready()
- await page.locator('#concurrency').selectOption('2');await page.locator('#runs').fill('1')
+ await page.locator('#runs').fill('1')
  for(const id of ['account-us-east','account-us-west','account-pending'])await account(id).locator('.select-account').check()
  await page.evaluate(()=>{fixture.holdAllSteps=true})
- await page.locator('#start').click();await page.waitForFunction(()=>fixture.releaseSteps.length===2)
+ await page.locator('#start').click();await page.waitForFunction(()=>fixture.releaseSteps.length===3)
  await page.evaluate(()=>{fixture.failStep=true;fixture.releaseSteps[0]()})
- await page.waitForFunction(()=>fixture.activeSteps===1)
+ await page.waitForFunction(()=>fixture.activeSteps===2)
  assert.equal(await page.locator('#start').isDisabled(),true)
- assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start').length),2)
- await page.evaluate(()=>{fixture.holdAllSteps=false;fixture.releaseSteps[1]()})
+ assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start').length),3)
+ await page.evaluate(()=>{fixture.holdAllSteps=false;fixture.releaseSteps[1]();fixture.releaseSteps[2]()})
  await page.getByText('执行已中止，请刷新历史核对请求状态',{exact:true}).waitFor()
- assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start').length),2)
+ assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start').length),3)
  assert.equal(await page.locator('#start').isEnabled(),true)
  const maxBridge=await page.evaluate(async()=>{
   let active=0,max=0

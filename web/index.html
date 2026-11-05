@@ -7,7 +7,6 @@
 <label>模型<select id="model" required><option value="">先选择 Client Key</option></select></label>
 <label id="effort-label">推理强度<select id="effort"><option value="none">默认</option><option value="minimal">minimal</option><option value="low" selected>low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
 <label id="runs-label">每账号次数<input id="runs" type="number" min="1" max="10" value="1" required></label>
-<label>账号并发<select id="concurrency"><option value="1">1（串行）</option><option value="2" selected>2</option><option value="3">3</option><option value="4">4</option></select></label>
 <label id="variant-label" hidden>绘图版本<select id="variant"><option value="original">原版 · 鹈鹕骑车</option><option value="all-in-one">多合一 · 复杂场景</option></select></label>
 <p id="hint" class="muted">糖果题按回答中是否出现独立数字 21 评分，展开原文核对结论</p>
 <button id="start" type="submit">测试选中的账号</button><button id="pause" type="button" class="secondary" disabled>本题完成后暂停</button>
