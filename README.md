@@ -1,17 +1,17 @@
-# CPS Codex 能力测试 v0.1.7
+# CPS Codex 能力测试 v0.1.8
 
 面向 Codex Proxy RS（CPS）的独立进程插件，参考 [haowang02/cpa-plugin-codex-candy-eval](https://github.com/haowang02/cpa-plugin-codex-candy-eval) 实现。无需 CPA、额外管理密码、Python 或在线指纹服务。
 
 ## 安装与使用
 
-安装包与 SHA-256 校验文件见 [v0.1.7 Release](https://github.com/jiahao6635/cps-codex-candy-eval/releases/tag/v0.1.7)。
+已发布的安装包与 SHA-256 校验文件见 [GitHub Releases](https://github.com/jiahao6635/cps-codex-candy-eval/releases)。本地构建的安装包和校验文件位于 `dist/`。
 
-最低要求 CPS **3.33.0**，进程协议 RPC v7、management v2。SDK 固定于 CPS v3.33.0 的提交 `8c8618aa0f841638262262e3338c115bc075f125`，兼容目标为 [CPS v3.33.0](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.33.0)。尚未在运行中的 CPS 安装验收。
+最低要求 **CPS 3.33.0 正式版**，宿主须支持清单 v2、RPC v7 和 management v2。SDK 与打包工具基于 [CPS v3.62.0](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.62.0)。CPS 的 SemVer 校验会对 RC 等预发行版本提示兼容风险。
 
 使用 RPC v5 的 CPS 宿主请继续使用插件 v0.1.1 或 v0.1.2；CPS v3.32.0（RPC v6）使用 v0.1.3；CPS v3.33.0（RPC v7）使用 v0.1.4 及之后的版本。旧版 CPS 3.29.3–3.29.6（RPC v4）继续使用 v0.1.0。同一插件实例沿用 `history` 状态命名空间与 schema v1，升级不自动迁移或清理已有历史。
 
-1. 打开 CPS → 插件管理 → 安装 → 上传包，选 `local.codex-candy-eval-0.1.7-x86_64-unknown-linux-gnu.tar.gz`（Linux x86_64）。Apple Silicon 本机 CPS 使用对应的 `aarch64-apple-darwin` 包。
-2. 确认来源和完整信任，接受制品并启用；无额外插件配置项。
+1. 打开 CPS → 插件管理 → 安装 → 上传包，选 `local.codex-candy-eval-0.1.8-x86_64-unknown-linux-gnu.tar.gz`（Linux x86_64）。Apple Silicon 本机 CPS 使用对应的 `aarch64-apple-darwin` 包。
+2. 确认来源和完整信任后接受制品。首次安装可启用默认实例。升级时在已有实例的版本列表中切换到 `0.1.8`，以沿用该实例的历史记录。
 3. 从插件菜单打开「Codex 能力测试」，选 Client Key、模型和账号，点击测试。
 
 所选 Key 必须有权访问目标账号和模型，并有可用预算。账号指定通过 `host.model.execute_stream` 完成；宿主负责凭据、代理、账号约束、计费和请求日志。插件只获取展示事实，不读取原始账号令牌或 Key 密钥，不改账号、分组、优先级或 Key。
@@ -38,11 +38,12 @@
 - 插件不限制账号并发；每一轮题目等待所有账号返回后再进入下一轮。关闭页面会中止页面流程，已保存的待继续轮次可恢复。并发会增加瞬时额度消耗，并可能受 Client Key 或上游并发限制。
 - 模型建立与读取共用最多 **120 秒**；宿主请求剩余预算不足时会缩短，并为流清理、评分和状态保存预留时间。Management 请求上限为 **170 秒**。与 CPA 参考项目的 3/10 分钟上限不同；无自动重试、定时巡检、通知或自动优先级调整。
 - 每轮受 CPS **256 KiB** 单条状态上限约束。超大回答不参与评分；若汇总状态超限，保留请求事实并移除回答原文，页面显示原因。
-- 本地协议测试模拟 CPS 和模型返回，浏览器测试使用明确的演示账号。尚未在真实 CPS 安装、调用真实模型或验证生产计费，也未进行 Linux 进程实跑。
 
 ## 构建与验证
 
-当前验证记录见 [v0.1.4 兼容性与结果标识验证](VALIDATION-v0.1.4.md)。历史记录保留在 [v0.1.3 验证](VALIDATION-v0.1.3.md)、[v0.1.2 账号与历史验证](VALIDATION-v0.1.2.md)、[v0.1.1 兼容性验证](VALIDATION-v0.1.1.md) 和 [v0.1.0 验证](VALIDATION.md)。
+macOS 安装包已在隔离的 CPS `3.33.0`、`3.62.0`、`3.62.1-rc.5` 上通过安装、启用和模拟上游测评。`3.62.0` 已验证在原实例从 `0.1.7` 切换到 `0.1.8` 后可读取原有历史。RC 版启动时需要确认兼容风险。真实模型、生产计费及 Linux 宿主运行尚待验证。
+
+历史验证记录见 [v0.1.4](VALIDATION-v0.1.4.md)、[v0.1.3](VALIDATION-v0.1.3.md)、[v0.1.2](VALIDATION-v0.1.2.md)、[v0.1.1](VALIDATION-v0.1.1.md) 和 [v0.1.0](VALIDATION.md)。
 
 要求 Go 1.26+、Rust 1.99.1、目标 Rust std，以及与上述 SDK 一致的 CPS `cpr-plugin` 打包工具。代码只通过固定 Git SDK 依赖宿主，无本地源码路径依赖。
 
