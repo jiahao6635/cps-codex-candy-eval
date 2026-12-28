@@ -105,8 +105,11 @@ func handle(q Input) (any, error) {
 			return donaldReport(q.Answers[0])
 		case "pelican":
 			code := extractCode(q.Answers[0])
-			if code == "" || len(code) > 256<<10 {
-				return nil, errors.New("绘图回答缺少 HTML/SVG 或超过 256 KiB")
+			if code == "" {
+				return nil, errors.New("绘图回答缺少 HTML/SVG")
+			}
+			if len(code) > pelicanMaxCode {
+				return nil, errors.New("绘图代码超过 256 KiB")
 			}
 			return map[string]any{"html": code}, nil
 		case "fingerprint":

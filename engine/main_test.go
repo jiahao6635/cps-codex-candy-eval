@@ -18,8 +18,23 @@ func TestCandyAndPelican(t *testing.T) {
 	if extractCode("```svg\n<svg/>\n```") != "<svg/>" {
 		t.Fatal("missing SVG")
 	}
-	if _, err := handle(Input{Op: "score", Kind: "pelican", Jobs: []Job{{}}, Answers: []string{"no code"}}); err == nil {
-		t.Fatal("invalid drawing accepted")
+}
+
+func TestPelicanCodeLimit(t *testing.T) {
+	code := "<svg>" + strings.Repeat(" ", pelicanMaxCode-11) + "</svg>"
+	for _, tc := range []struct{ answer, want string }{
+		{"no code", "绘图回答缺少 HTML/SVG"},
+		{code, ""},
+		{strings.Replace(code, " ", "图", 1), "绘图代码超过 256 KiB"},
+	} {
+		v, err := handle(Input{Op: "score", Kind: "pelican", Jobs: []Job{{}}, Answers: []string{tc.answer}})
+		if tc.want == "" {
+			if err != nil || v.(map[string]any)["html"] != code {
+				t.Fatalf("valid drawing at limit: %v", err)
+			}
+		} else if err == nil || err.Error() != tc.want {
+			t.Fatalf("want %q, got %v", tc.want, err)
+		}
 	}
 }
 func TestPrepareAndCodexContext(t *testing.T) {

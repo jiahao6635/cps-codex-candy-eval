@@ -265,13 +265,13 @@ fn parse_sse(
     }
     Ok(())
 }
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-// RPC v7 caps a single callback at the host's buffered body limit.
-// RPC v9 may deliver the whole encoded event batch in one read.
+const MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+// CPS 3.70.0-rc.3 uses the 1 MiB buffered-body budget for stream_read.
+// A single completed event may contain both the parsed and the raw drawing.
 const STREAM_READ_BYTES: usize = if cfg!(feature = "rpc-v7") {
-    256 * 1024
+    1024 * 1024
 } else {
-    MAX_RESPONSE_BYTES
+    MAX_BUFFER_BYTES
 };
 
 pub async fn execute(
@@ -283,9 +283,14 @@ pub async fn execute(
     let budget = host
         .remaining_budget()
         .unwrap_or(std::time::Duration::from_secs(170));
+    let limit = if crate::draw::long_drawing(run) {
+        crate::draw::MODEL_SECONDS
+    } else {
+        120
+    };
     let model_budget = budget
         .saturating_sub(std::time::Duration::from_secs(35))
-        .min(std::time::Duration::from_secs(120));
+        .min(std::time::Duration::from_secs(limit));
     if model_budget.is_zero() {
         return Err(fault("剩余调用时间不足，请稍后重新测试"));
     }
@@ -298,7 +303,11 @@ pub async fn execute(
         let mut out = Output::default();
         let mut complete = false;
         let mut buffer = String::new();
-        let mut total = 0;
+        // CPS events include protocol metadata and may encode both the original wire
+        // and parsed JSON. For drawings, bound the live buffer, not discarded deltas.
+        // Only the final assistant text is retained and checked against the 256 KiB cap.
+        let mut remaining = MAX_BUFFER_BYTES;
+        let drawing = crate::draw::drawing(run);
         loop {
             let reply = host
                 .call(
@@ -311,6 +320,16 @@ pub async fn execute(
             let state: ModelStreamReadResult =
                 serde_json::from_value(reply.result).map_err(|_| fault("模型流状态错误"))?;
             ended = state.end;
+            if reply.payload.len() > remaining {
+                return Err(fault(if drawing {
+                    "绘图单批事件超过 4 MiB"
+                } else {
+                    "模型响应超过 4 MiB"
+                }));
+            }
+            if !drawing {
+                remaining -= reply.payload.len();
+            }
             let batch = if reply.payload.is_empty() && state.events == 0 {
                 ModelEventBatch::default()
             } else {
@@ -318,10 +337,6 @@ pub async fn execute(
             };
             if batch.events.len() != state.events as usize {
                 return Err(fault("模型事件数量不一致"));
-            }
-            total += reply.payload.len();
-            if total > MAX_RESPONSE_BYTES {
-                return Err(fault("模型响应超过 4 MiB"));
             }
             for event in batch.events {
                 if let Some(wire) = event.wire {
@@ -339,6 +354,9 @@ pub async fn execute(
                             consume(data, &mut out, &mut complete)?;
                         }
                         WirePayload::RawSse { frame } => {
+                            if frame.len() > MAX_BUFFER_BYTES - buffer.len() {
+                                return Err(fault("未解析的 SSE 数据超过 4 MiB"));
+                            }
                             buffer.push_str(
                                 std::str::from_utf8(&frame).map_err(|_| fault("SSE 编码错误"))?,
                             );
@@ -358,7 +376,12 @@ pub async fn execute(
         }
     })
     .await
-    .unwrap_or_else(|_| Err(fault("模型请求超时")));
+    .unwrap_or_else(|_| {
+        Err(fault(format!(
+            "模型请求超时（等待 {:.0} 秒）",
+            model_budget.as_secs_f64()
+        )))
+    });
     // EOF 时宿主已经释放句柄，仅关闭尚未结束的流；父调用结束仍会回收剩余资源
     if !ended {
         let close = tokio::time::timeout(
@@ -373,7 +396,13 @@ pub async fn execute(
         if !matches!(close, Ok(Ok(_))) {
             return Ok((
                 stream.request_id,
-                Err(fault("模型请求失败，且关闭流失败；请检查 CPS 日志")),
+                Err(fault(format!(
+                    "{}；关闭流失败，请检查 CPS 日志",
+                    result
+                        .err()
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "模型请求失败".into())
+                ))),
             ));
         }
     }

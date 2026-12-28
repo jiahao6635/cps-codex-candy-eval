@@ -40,6 +40,14 @@ await page.addInitScript(()=>{
  const make=(id,account_id,kind,extra={})=>({id,slot:Number(id.slice(1)),created_at:time-Number(id.slice(1))*60_000,account_id,account_name:'openai OAuth',kind,model:'test-model',effort:'low',variant:'original',status:'completed',jobs:[{}],attempts:[{status:'completed',correct:true,answer:'最少取出21颗（演示回答）',duration_ms:100,usage:{input_tokens:14000,output_tokens:20},request_id:'fixture-'+id}],report:{correct:1,valid:1,total:1},...extra})
  const initial=[make('r0','account-us-east','candy',{attempts:[{status:'completed',correct:true,answer:'**答案：21**，公式 \\(\\frac{1}{2}\\) <img src=x onerror=alert(1)>',duration_ms:100,usage:{input_tokens:14000,output_tokens:20}}]}),make('r1','account-us-west','candy',{attempts:[{status:'completed',correct:false,answer:'错误答案',duration_ms:100}],report:{correct:0,valid:1,total:1}}),make('r2','account-us-east','pelican',{report:{html:svg}}),make('r3','account-us-west','pelican',{report:{html:'<html><head><style>svg{background:#eff8ee}</style></head><body>'+svg+'</body></html>'}}),make('r4','account-disabled','candy'),make('r5','account-removed','candy',{account_name:'美国旧账号',account_email:'removed@example.invalid'}),make('r6','account-us-east','candy'),make('r7','account-us-east','pelican',{report:{html:'<svg><broken></svg>'}})]
  if(!localStorage.getItem('runs'))localStorage.setItem('runs',JSON.stringify(initial))
+ const summarize=run=>{
+  const summary=structuredClone(run)
+  delete summary.jobs
+  summary.has_drawing=!!summary.report?.html
+  if(summary.report)delete summary.report.html
+  for(const attempt of summary.attempts){if(attempt.answer)attempt.preview=Array.from(attempt.answer).slice(0,160).join('');delete attempt.answer}
+  return summary
+ }
  window.fixture={calls:[],failRun:false,failBootstrap:false,holdStart:false,holdStep:false,failStep:false,holdAllSteps:false,releaseSteps:[],activeSteps:0,maxActiveSteps:0}
  window.codexProxyPlugin={version:2,request:async q=>{
   const data=q.body?JSON.parse(q.body):null,path=q.path.slice(4)
@@ -51,9 +59,7 @@ await page.addInitScript(()=>{
   }
   if(path==='models')out={models:['test-model','gpt-6.3-astra'],allowed_accounts:accounts.filter(a=>a.enabled && (data.key_id==='k' || a.id==='account-us-east')).map(a=>a.id)}
   if(path==='download')out={ready:true,filename:'donald-'+data.id+'.html'}
-  if(path==='history')out={runs:location.pathname==='/before'?runs:runs.map(r=>{
-   const summary=structuredClone(r);delete summary.jobs;summary.attempts.forEach(a=>{if(a.answer)a.preview=Array.from(a.answer).slice(0,160).join('');delete a.answer});summary.has_drawing=!!summary.report?.html;if(summary.report)delete summary.report.html;return summary
-  }),limit:1200,next:null}
+  if(path==='history')out={runs:location.pathname==='/before'?runs:runs.map(summarize),limit:1200,next:null}
   if(path==='run'){
    if(window.fixture.failRun){window.fixture.failRun=false;throw Error('模拟原文加载失败')}
    out={run:runs.find(r=>r.id===data.id && r.slot===data.slot)}
@@ -64,17 +70,32 @@ await page.addInitScript(()=>{
    if(!a?.enabled){status=400;out={error:{message:'账号不可测试'}}}
    else{const run={...data,id:crypto.randomUUID(),slot:runs.length,created_at:Date.now(),account_name:a.name,account_email:a.email,account_plan:a.plan,jobs:Array(data.kind==='fingerprint'?3:data.kind==='candy'?data.runs:1).fill({}),attempts:[],status:'ready'};runs.unshift(run);out={run}}
   }
+  if(path==='draw'||path==='draw-status'){
+   if(q.method!=='POST')throw Error('绘图接口须使用 POST')
+   if(path==='draw-status' && fixture.failDrawStatus)throw Error('模拟绘图查询中断')
+   if(path==='draw' && fixture.drawAckMs)await new Promise(resolve=>setTimeout(resolve,fixture.drawAckMs))
+   out={results:data.runs.map(({id,slot})=>{
+    const run=runs.find(r=>r.id===id && r.slot===slot)
+    if(path==='draw'){
+     if(run.status!=='ready'||run.account_id===fixture.rejectDraw)return {id,error:'模拟后台拒绝'}
+     run.status='running'
+     fixture.drawAccepted=performance.now()
+     return {id,status:'running'}
+    }
+    if(run.account_id===fixture.slowDraw){delete fixture.slowDraw;return {id,status:'running'}}
+    if(fixture.drawDelayMs && performance.now()-fixture.drawAccepted<fixture.drawDelayMs)return {id,status:'running'}
+    run.status='completed'
+    run.report=run.kind==='donald'?{html:svg,strokes:1,over_limit:false}:{html:svg}
+    run.attempts=[{status:'completed',answer:svg,request_id:'fixture-draw',duration_ms:160000}]
+    return {id,status:'completed',summary:summarize(run)}
+   }).reverse()}
+  }
   if(path==='steps'){
    const results=await Promise.all(data.runs.map(async identity=>{
     try{
       const response=await window.codexProxyPlugin.request({path:'api/step',body:JSON.stringify(identity)})
       const {run}=JSON.parse(new TextDecoder().decode(response.body))
-      const summary=structuredClone(run)
-      delete summary.jobs
-      summary.has_drawing=!!summary.report?.html
-      if(summary.report)delete summary.report.html
-      for(const attempt of summary.attempts){attempt.preview=attempt.answer?.slice(0,160);delete attempt.answer}
-      return {id:identity.id,status:run.status,summary}
+      return {id:identity.id,status:run.status,summary:summarize(run)}
     }catch(e){return {id:identity.id,error:e.message}}
    }))
    out={results};runs=JSON.parse(localStorage.getItem('runs'))
@@ -495,6 +516,73 @@ try{
    await fullRun(pending)
    if(fixture.calls.filter(c=>c.path==='run' && c.data.id===pending.id).length!==before+2)throw Error('A pending report was cached')
  })
+ // Old drawing failures must show the request error in list, report and history.
+ await page.setViewportSize({width:1440,height:1100})
+ await page.evaluate(()=>{
+  const saved=JSON.parse(localStorage.getItem('runs')),base={...saved[0],created_at:Date.now(),key_id:'k',status:'completed',kind:'pelican',effort:'high',jobs:[{}],report:{error:'绘图回答缺少 HTML/SVG 或超过 256 KiB'}}
+  const failed={status:'failed',error:'模型请求超时',duration_ms:120000,request_id:'fixture-timeout',answer:''}
+  saved.unshift({...base,id:'r900',slot:900,account_id:'account-us-east',attempts:[failed]},
+   {...base,id:'r901',slot:901,account_id:'account-us-west',attempts:[{status:'completed',answer:'没有绘图代码'}]},
+   {...base,id:'r902',slot:902,account_id:'account-us-east',kind:'donald',attempts:[failed],report:{error:'模型请求超时'}},
+   {...base,id:'r903',slot:903,account_id:'account-no-email',kind:'donald',effort:'xhigh',status:'ready',attempts:[],report:null})
+  localStorage.setItem('runs',JSON.stringify(saved))
+ })
+ await page.reload();await ready()
+ await page.locator('#kind').selectOption('pelican')
+ assert.match(await page.locator('#hint').textContent(),/600 秒/)
+ assert.match(await east.locator('.recent-result').textContent(),/请求失败.*模型请求超时/)
+ assert.equal(await account('account-us-west').locator('.recent-result').textContent(),'绘图回答缺少 HTML/SVG')
+ await east.getByRole('button',{name:'报告',exact:true}).click()
+ await page.locator('#record-content .sample').first().waitFor()
+ assert.match(await page.locator('#record-content .result').textContent(),/请求失败.*模型请求超时/)
+ assert.match(await page.locator('#record-content').textContent(),/fixture-timeout/)
+ assert.doesNotMatch(await page.locator('#record-content').textContent(),/256 KiB/)
+ await page.locator('#close-record').click()
+ await east.locator('.account-history > summary').click()
+ await east.locator('[data-run="r900"] .result').waitFor()
+ assert.match(await east.locator('[data-run="r900"] .result').textContent(),/请求失败.*模型请求超时/)
+ await page.locator('#kind').selectOption('donald')
+ assert.match(await east.locator('.recent-result').textContent(),/请求失败.*模型请求超时/)
+ // Resume uses the saved xhigh effort, even when the current form shows low.
+ const pausedDrawing=account('account-no-email')
+ await pausedDrawing.locator('.account-history > summary').click()
+ await pausedDrawing.locator('[data-run="r903"] > summary').click()
+ await pausedDrawing.locator('.resume').click();await done()
+ assert.match(await pausedDrawing.locator('.recent-result').textContent(),/1 \/ 10 笔/)
+ assert.deepEqual(await page.evaluate(()=>fixture.calls.filter(c=>['draw','draw-status','step','steps'].includes(c.path)).map(c=>[c.path,c.data.runs])),[['draw',[{id:'r903',slot:903}]],['draw-status',[{id:'r903',slot:903}]]])
+ await page.locator('#kind').selectOption('pelican')
+ await page.locator('#effort').selectOption('medium')
+ await east.locator('.test-account').click();await done()
+ assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='steps').length),1)
+ // Pause does not cancel the accepted batch. Completed IDs are removed from later polls.
+ await page.reload();await ready()
+ await page.locator('#kind').selectOption('pelican')
+ await page.locator('#effort').selectOption('high')
+ await page.locator('#parallel').fill('2')
+ for(const id of ['account-us-east','account-us-west','account-pending'])await account(id).locator('.select-account').check()
+ await page.evaluate(()=>{fixture.slowDraw='account-us-west'})
+ await page.locator('#start').click()
+ await page.waitForFunction(()=>document.getElementById('progress-detail').textContent.includes('等待后台绘图'))
+ await page.locator('#pause').click()
+ assert.equal(await page.locator('#start').isDisabled(),true)
+ await page.getByText('已暂停，可在历史记录中继续',{exact:true}).waitFor()
+ assert.deepEqual(await page.evaluate(()=>fixture.calls.filter(c=>['draw','draw-status','step','steps'].includes(c.path)).map(c=>[c.path,c.data.runs.length])),[['draw',2],['draw-status',2],['draw-status',1]])
+ assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start').length),2)
+ for(const id of ['account-us-east','account-us-west'])assert.match(await account(id).locator('.recent-result').textContent(),/绘图已生成/)
+ // A partial rejection still waits for the accepted drawing and stops later groups.
+ await page.evaluate(()=>{fixture.calls=[];fixture.rejectDraw='account-us-west'})
+ await page.locator('#start').click()
+ await page.getByText('执行已中止，请刷新历史核对请求状态',{exact:true}).waitFor()
+ assert.match(await page.locator('#error').textContent(),/模拟后台拒绝/)
+ assert.deepEqual(await page.evaluate(()=>fixture.calls.filter(c=>['draw','draw-status','step','steps'].includes(c.path)).map(c=>[c.path,c.data.runs.length])),[['draw',2],['draw-status',1]])
+ assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start').length),2)
+ assert.match(await east.locator('.recent-result').textContent(),/绘图已生成/)
+ await page.evaluate(()=>{fixture.calls=[];fixture.failDrawStatus=true})
+ await east.locator('.test-account').click()
+ await page.getByText('模拟绘图查询中断',{exact:true}).waitFor()
+ await page.waitForFunction(()=>!document.getElementById('refresh').disabled)
+ assert.deepEqual(await page.evaluate(()=>fixture.calls.filter(c=>['draw','draw-status','step','steps'].includes(c.path)).map(c=>c.path)),['draw','draw-status'])
+ assert.match(await east.locator('.recent-result').textContent(),/请求未确认/)
  const maxBridge=await page.evaluate(async()=>{
   let active=0,max=0
   window.codexProxyPlugin.request=async()=>{active++;max=Math.max(active,max);await new Promise(resolve=>setTimeout(resolve,10));active--;return {status:200,contentType:'application/json',body:new TextEncoder().encode('{}').buffer}}
@@ -502,6 +590,52 @@ try{
   return max
  })
  assert.equal(maxBridge,7,'The plugin must leave room under CPS bridge concurrency limit')
+ // Simulate long model runs without waiting ten real minutes. Count only submissions and status polls.
+ await page.clock.install({time:new Date('2030-01-01T00:00:00Z')})
+ await page.reload();await ready()
+ await page.clock.pauseAt(new Date('2030-01-01T00:01:00Z'))
+ const timedDraw=async(kind,effort,drawDelayMs,drawAckMs=0)=>{
+  await page.locator('#kind').selectOption(kind)
+  await page.locator('#effort').selectOption(effort)
+  await page.evaluate(timing=>{Object.assign(fixture,{calls:[]},timing)},{drawDelayMs,drawAckMs})
+  await east.locator('.test-account').click()
+  assert.equal(await page.locator('#start').getAttribute('aria-busy'),'true')
+ }
+ const drawCounts=()=>page.evaluate(()=>['start','draw','draw-status','step','steps'].map(path=>fixture.calls.filter(c=>c.path===path).length))
+ await timedDraw('pelican','high',596_000)
+ await page.clock.runFor(392_000)
+ assert.deepEqual(await drawCounts(),[1,1,98,0,0])
+ assert.match(await page.locator('#progress-detail').textContent(),/等待后台绘图/)
+ await page.clock.runFor(204_000)
+ await done()
+ assert.deepEqual(await drawCounts(),[1,1,149,0,0])
+ assert.match(await east.locator('.recent-result').textContent(),/绘图已生成/)
+ // The 30s completion window starts after the 600s model budget, independent of the submission handshake.
+ await timedDraw('donald','xhigh',628_000,45_000)
+ await page.clock.runFor(45_000)
+ assert.deepEqual(await drawCounts(),[1,1,0,0,0])
+ await page.clock.runFor(604_000)
+ assert.deepEqual(await drawCounts(),[1,1,151,0,0])
+ assert.equal(await page.locator('#start').getAttribute('aria-busy'),'true')
+ await page.clock.runFor(24_000)
+ await done()
+ assert.deepEqual(await drawCounts(),[1,1,157,0,0])
+ assert.match(await east.locator('.recent-result').textContent(),/1 \/ 10 笔/)
+ // A late result must not cause extra polling, a second submission, or a synchronous fallback.
+ await timedDraw('pelican','high',632_000)
+ await page.clock.runFor(629_999)
+ assert.equal(await page.locator('#start').getAttribute('aria-busy'),'true')
+ await page.clock.runFor(1)
+ assert.match(await page.locator('#error').textContent(),/等待绘图结果超时/)
+ assert.equal(await page.locator('#start').getAttribute('aria-busy'),'false')
+ assert.match(await east.locator('.recent-result').textContent(),/请求未确认/)
+ await page.clock.runFor(60_000)
+ assert.deepEqual(await drawCounts(),[1,1,157,0,0])
+ await timedDraw('pelican','xhigh',0,51_000)
+ await page.clock.runFor(50_000)
+ assert.match(await page.locator('#error').textContent(),/未确认后台是否接收绘图/)
+ await page.clock.runFor(10_000)
+ assert.deepEqual(await drawCounts(),[1,1,0,0,0])
  assert.deepEqual(errors,[])
- console.log('Browser QA passed: six test types, key scope, group and plan filters, visible selection, bounded batches, report and history pagination, legacy records, pause/resume, SVG isolation, keyboard, mobile, dark theme, request safety, reduced motion')
+ console.log('Browser QA passed: six test types, key scope, group and plan filters, visible selection, bounded batches, report and history pagination, legacy records, pause/resume, 600s drawing and 630s polling deadlines, SVG isolation, keyboard, mobile, dark theme, request safety, reduced motion')
 }finally{await browser.close();server.close()}

@@ -4,6 +4,7 @@
 extern crate gateway_plugin_sdk_v7 as gateway_plugin_sdk;
 
 mod download;
+mod draw;
 mod engine;
 mod host;
 mod probe;
@@ -19,6 +20,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 // 为模型执行、评分和状态保存预留时间，保持小于管理页面桥的 180 秒期限
 pub const MANAGEMENT_TIMEOUT_MS: u64 = 170_000;
+pub const MAINTENANCE_TIMEOUT_MS: u64 = (draw::MODEL_SECONDS + 60) * 1000;
 const LEGACY_SLOTS: usize = 64;
 const SLOTS: usize = 1200;
 const GROUP_TARGET: usize = 20;
@@ -34,6 +36,7 @@ pub(crate) fn now() -> u64 {
 struct Service {
     engine: engine::Engine,
     downloads: download::Downloads,
+    drawings: draw::Queue,
     lock: Mutex<()>,
     slots: Vec<Mutex<()>>,
     active: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -61,6 +64,7 @@ pub fn plugin() -> Result<ComposedPlugin, Box<dyn std::error::Error>> {
     Ok(build(Arc::new(Service {
         engine,
         downloads: Default::default(),
+        drawings: Default::default(),
         lock: Mutex::new(()),
         slots: (0..SLOTS).map(|_| Mutex::new(())).collect(),
         active: Default::default(),
@@ -78,6 +82,8 @@ fn build(service: Arc<Service>) -> Result<ComposedPlugin, AuthorError> {
             ("POST", "api/start"),
             ("POST", "api/step"),
             ("POST", "api/steps"),
+            ("POST", "api/draw"),
+            ("POST", "api/draw-status"),
             ("POST", "api/stop"),
         ]
         .into_iter()
@@ -117,7 +123,15 @@ fn build(service: Arc<Service>) -> Result<ComposedPlugin, AuthorError> {
         }],
     };
     let callback_service = service.clone();
+    let drawing_service = service.clone();
     PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
+        .on(methods::RECONCILE, move |call| {
+            let s = drawing_service.clone();
+            async move {
+                s.drawings.process(&s, &call.host).await;
+                Ok(TypedReply::new(gateway_plugin_sdk::client::Empty {}))
+            }
+        })?
         .on(methods::MANAGEMENT_CALLBACK, move |call| {
             let s = callback_service.clone();
             async move { Ok(s.downloads.take(&call.request).await) }
@@ -451,9 +465,14 @@ async fn dispatch(s: &Service, c: &TypedCall<ManagementRequest>) -> Result<Value
             Ok(json!({"run":r}))
         }
         ("POST", "api/step") | ("POST", "api/stop") => {
-            step(s, h, input(c)?, c.request.path == "api/stop").await
+            let action = if c.request.path == "api/stop" {
+                Action::Stop
+            } else {
+                Action::Step
+            };
+            step(s, h, input(c)?, action).await
         }
-        ("POST", "api/steps") => {
+        ("POST", "api/steps" | "api/draw" | "api/draw-status") => {
             let batch: Batch = input(c)?;
             let mut slots = std::collections::HashSet::new();
             if batch.runs.is_empty()
@@ -462,10 +481,16 @@ async fn dispatch(s: &Service, c: &TypedCall<ManagementRequest>) -> Result<Value
             {
                 return Err(fault("每批仅支持 1–16 个不同的测试轮次"));
             }
+            if c.request.path == "api/draw" {
+                return s.drawings.submit(h, batch.runs).await;
+            }
+            if c.request.path == "api/draw-status" {
+                return draw::status(h, batch.runs).await;
+            }
             let results =
                 futures_util::future::join_all(batch.runs.into_iter().map(|q| async move {
                     let id = q.id.clone();
-                    match step(s, h, q, false).await {
+                    match step(s, h, q, Action::Step).await {
                         Ok(mut v) => {
                             let summary = history_summary(v["run"].take());
                             json!({"id":id,"status":summary["status"],"summary":summary})
@@ -479,11 +504,16 @@ async fn dispatch(s: &Service, c: &TypedCall<ManagementRequest>) -> Result<Value
         _ => Err(fault("接口不存在")),
     }
 }
+enum Action<'a> {
+    Step,
+    Stop,
+    Draw(&'a mut Option<draw::Started>),
+}
 async fn step(
     s: &Service,
     h: &gateway_plugin_sdk::client::HostClient,
     q: Identity,
-    stop: bool,
+    action: Action<'_>,
 ) -> Result<Value, PluginFault> {
     if q.slot >= SLOTS {
         return Err(fault("历史槽位无效"));
@@ -497,7 +527,7 @@ async fn step(
     if r["id"] != q.id {
         return Err(fault("此历史记录已被覆盖"));
     }
-    if stop {
+    if matches!(action, Action::Stop) {
         if r["status"] != "completed" {
             r["status"] = json!("stopped");
             host::write(h, q.slot, &r, Some(version)).await?;
@@ -508,6 +538,9 @@ async fn step(
         return Err(fault(
             "测试不在可继续状态；中断的请求需停止后重新创建，以避免重复计费",
         ));
+    }
+    if matches!(action, Action::Draw(_)) && !draw::long_drawing(&r) {
+        return Err(fault("仅高推理强度绘图支持后台执行"));
     }
     let account_id = r["account_id"]
         .as_str()
@@ -555,9 +588,24 @@ async fn step(
             "job":job
         }))
         .await?;
+    // A queued submission whose caller went away must not start a new billable request.
+    if let Action::Draw(started) = &action
+        && started.as_ref().is_none_or(|tx| tx.is_closed())
+    {
+        return Err(fault("后台绘图提交已取消"));
+    }
     r["status"] = json!("running");
     // Bind the final compare-and-swap to our own write, even across CPS nodes.
     version = host::write(h, q.slot, &r, Some(version)).await?;
+    if let Action::Draw(started) = action
+        && let Some(tx) = started.take()
+        && tx.send(Ok(())).is_err()
+    {
+        // Submission expired while the running write was in flight. No model call was made.
+        r["status"] = json!("ready");
+        host::write(h, q.slot, &r, Some(version)).await?;
+        return Err(fault("后台绘图提交已取消"));
+    }
     let began = now();
     let result = host::execute(h, &r, body).await;
     let mut attempt =
@@ -579,7 +627,11 @@ async fn step(
                 _ => 262144,
             };
             if out.text.len() > limit {
-                attempt["error"] = json!("回答超过保存上限；不参与评分")
+                attempt["error"] = if draw::drawing(&r) {
+                    json!("绘图回答超过 256 KiB，未保存原文")
+                } else {
+                    json!("回答超过保存上限；不参与评分")
+                }
             } else {
                 attempt["answer"] = json!(out.text);
                 attempt["status"] = json!("completed")
@@ -602,18 +654,21 @@ async fn step(
     let complete = index + 1 == r["jobs"].as_array().unwrap().len();
     r["status"] = json!(if complete { "completed" } else { "ready" });
     if complete {
-        let answers = r["attempts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| a["answer"].clone())
-            .collect::<Vec<_>>();
         if r["kind"] == "candy" {
             let attempts = r["attempts"].as_array().unwrap();
             r["report"] = json!({"correct":attempts.iter().filter(|a|a["correct"]==true).count(),"valid":attempts.iter().filter(|a|a["status"]=="completed").count(),"total":attempts.len()});
         } else if matches!(r["kind"].as_str(), Some("audio" | "top_p")) {
             r["report"] = probe::report(&r["kind"], &r["model"], &r["attempts"][0]);
+        } else if draw::drawing(&r) && r["attempts"][0]["status"] == "failed" {
+            // A failed request has no drawing to score. Keep the original transport/storage error.
+            r["report"] = json!({"error":r["attempts"][0]["error"]});
         } else {
+            let answers: Vec<_> = r["attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| &a["answer"])
+                .collect();
             r["report"] = match s
                 .engine
                 .query(json!({"op":"score","kind":r["kind"],"jobs":r["jobs"],"answers":answers}))
@@ -624,11 +679,17 @@ async fn step(
             };
         }
     }
-    if serde_json::to_vec(&r)
-        .map_err(|_| fault("状态编码失败"))?
-        .len()
-        > 250 * 1024
-    {
+    let fits = |run: &Value| {
+        serde_json::to_vec(run)
+            .map(|v| v.len() <= 250 * 1024)
+            .map_err(|_| fault("状态编码失败"))
+    };
+    // The markup is usually saved twice. Prefer a working preview over discarding both copies.
+    if draw::drawing(&r) && r["report"]["html"].is_string() && !fits(&r)? {
+        r["attempts"][0]["answer"] = json!("");
+        r["attempts"][0]["storage_note"] = json!("单条记录空间不足，已保留绘图，未另存回答原文");
+    }
+    if !fits(&r)? {
         r["report"] = json!({"error":"结果超过 CPS 单条状态上限；回答原文未保存，请查看请求日志"});
         for a in r["attempts"].as_array_mut().unwrap() {
             a["answer"] = json!("");

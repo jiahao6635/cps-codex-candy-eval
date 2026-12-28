@@ -54,12 +54,15 @@ function icon(name) {
   return svg
 }
 document.querySelectorAll('[data-icon]').forEach((el) => el.append(icon(el.dataset.icon)))
+const drawingModelSeconds = 600
 const drawingNames = { pelican: '鹈鹕画面', donald: '唐老鸭黑白线稿' }
 const statusNames = { ready: '待继续', running: '请求未确认 / 请核对日志', completed: '已完成', stopped: '已停止' }
-async function api(path, data) {
+async function api(path, data, deadline = Infinity) {
   if (apiActive >= 7) await new Promise((resolve) => apiWaiters.push(resolve))
   else apiActive++
   try {
+    // Never submit an expired drawing request after waiting in the bridge queue.
+    if (performance.now() >= deadline) throw Error('绘图请求等待超时，请核对历史记录')
     const bridge = window.codexProxyPlugin
     if (!bridge || bridge.version !== 2) throw Error('请从 CPS 插件菜单打开此页')
     const response = await bridge.request({
@@ -417,17 +420,26 @@ function syncSelection(visible = visibleAccounts()) {
   document.querySelectorAll('.resume').forEach((el) => (el.disabled = busy || refreshing || !canResume(el.run)))
 }
 function result(run) {
-  const r = run.report
+  const r = run.report,
+    attempt = run.attempts?.[0]
+  // Older drawing reports scored an empty answer after a failed request.
+  if (drawingNames[run.kind] && attempt?.status === 'failed') return attempt.error || '请展开记录查看原因'
   if (!r) return statusNames[run.status] || run.status
   if (probeKinds.includes(run.kind)) {
     if (r.error) return r.error
     return r.observation || '未获取有效信号'
   }
   if (run.kind === 'donald') {
-    if (run.attempts?.[0]?.status === 'failed') return '请求失败，请展开记录查看原因'
     if (r.error) return '无法生成线稿 · ' + r.error
     return r.strokes + ' / 10 笔 · ' + (r.over_limit ? '超出笔数限制' : '请看图比较')
   }
+  if (
+    run.kind === 'pelican' &&
+    r.error === '绘图回答缺少 HTML/SVG 或超过 256 KiB' &&
+    attempt?.status === 'completed' &&
+    (attempt.answer || attempt.preview)
+  )
+    return '绘图回答缺少 HTML/SVG'
   if (r.error) return '无法评分：' + r.error
   if (run.kind === 'candy') return '正确 ' + r.correct + '/' + r.valid + ' · 请求失败 ' + (r.total - r.valid)
   if (run.kind === 'pelican') return run.has_drawing || r.html ? '绘图已生成' : '未生成绘图'
@@ -446,7 +458,9 @@ function statusBadge(label, tone) {
 function resultNode(run, classes = 'result') {
   const el = node('div', undefined, classes),
     r = run.report
-  if (run.kind === 'donald' && (r?.over_limit || r?.error)) el.classList.add('error-text')
+  if (drawingNames[run.kind] && run.attempts?.[0]?.status === 'failed')
+    el.append(statusBadge('! 请求失败', 'danger'))
+  else if (drawingNames[run.kind] && (r?.over_limit || r?.error)) el.classList.add('error-text')
   if (probeKinds.includes(run.kind) && r) {
     const [text, tone] = r.error
       ? ['请求失败', 'danger']
@@ -1091,6 +1105,64 @@ function queueHistory() {
   historyQueue = historyQueue.catch(() => {}).then(history)
   return historyQueue
 }
+function mergeSummaries(summaries) {
+  const changed = new Set(summaries.map((r) => r.slot))
+  replaceHistory([...summaries, ...runs.filter((r) => !changed.has(r.slot))])
+}
+function backgroundDrawing(run) {
+  return drawingNames[run.kind] && ['high', 'xhigh'].includes(run.effort)
+}
+async function drawRequest(path, pending, deadline) {
+  const remaining = deadline - performance.now()
+  const timeout = Error(
+    path === 'draw' ? '未确认后台是否接收绘图，请核对历史记录' : '等待绘图结果超时，后台可能仍在执行，请稍后刷新历史',
+  )
+  if (remaining <= 0) throw timeout
+  let timer
+  try {
+    return await Promise.race([
+      api(path, { runs: pending.map(({ id, slot }) => ({ id, slot })) }, deadline),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(timeout), remaining)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+async function drawBatch(pending) {
+  // Submit once. Even after a pause or a per-account error, finish watching accepted runs.
+  let { results } = await drawRequest('draw', pending, performance.now() + 50_000)
+  const deadline = performance.now() + (drawingModelSeconds + 30) * 1000
+  let firstError
+  while (pending.length) {
+    const byId = new Map(results.map((result) => [result.id, result]))
+    const summaries = []
+    pending = pending.filter((run) => {
+      const result = byId.get(run.id)
+      if (result?.status === 'running' && !result.error) {
+        activities.get(run.account_id).phase = '等待后台绘图'
+        return true
+      }
+      if (
+        result?.status === 'completed' &&
+        !result.error &&
+        result.summary?.id === run.id &&
+        result.summary.slot === run.slot
+      )
+        summaries.push(result.summary)
+      else firstError ||= Error(result?.error || '后台绘图结果缺失，请核对历史记录')
+      setActivity(null, run.account_id)
+      return false
+    })
+    if (summaries.length) mergeSummaries(summaries)
+    if (!pending.length) break
+    paintActivity()
+    await new Promise((resolve) => setTimeout(resolve, Math.min(4000, deadline - performance.now())))
+    results = (await drawRequest('draw-status', pending, deadline)).results
+  }
+  if (firstError) throw firstError
+}
 async function drive(run, accountIndex = 1, accountTotal = 1) {
   while (run.status === 'ready' && !paused) {
     setActivity({
@@ -1101,8 +1173,9 @@ async function drive(run, accountIndex = 1, accountTotal = 1) {
       questions: run.jobs.length,
       accountIndex,
       accountTotal,
-      phase: '等待模型返回',
+      phase: backgroundDrawing(run) ? '等待后台接收' : '等待模型返回',
     })
+    if (backgroundDrawing(run)) return drawBatch([run])
     run = (await api('step', { id: run.id, slot: run.slot })).run
     const item = activities.get(run.account_id)
     if (item) item.phase = '正在刷新结果'
@@ -1187,8 +1260,12 @@ async function startAccounts(ids) {
             questions: run.jobs.length,
             accountIndex: indexById.get(run.account_id),
             accountTotal: ids.length,
-            phase: '等待模型返回',
+            phase: backgroundDrawing(run) ? '等待后台接收' : '等待模型返回',
           })
+        if (backgroundDrawing(pending[0])) {
+          await drawBatch(pending)
+          break
+        }
         const { results } = await api('steps', { runs: pending.map(({ id, slot }) => ({ id, slot })) })
         const byId = new Map(results.map((result) => [result.id, result]))
         pending = pending.filter((run) => {
@@ -1206,13 +1283,9 @@ async function startAccounts(ids) {
           }
           return true
         })
-        if (results.length && results.every((result) => result.summary)) {
-          const changed = new Set(results.map((result) => result.summary.slot))
-          replaceHistory([
-            ...results.map((result) => result.summary),
-            ...runs.filter((run) => !changed.has(run.slot)),
-          ])
-        } else await queueHistory()
+        if (results.length && results.every((result) => result.summary))
+          mergeSummaries(results.map((result) => result.summary))
+        else await queueHistory()
       }
       // A management failure leaves accounting uncertain. Never retry or launch another group.
       if (firstError) throw firstError
@@ -1347,6 +1420,7 @@ function configure() {
     donald: '最多 10 笔，每次 M 或 m 算一笔。禁用工具和看图自检，可放大比较、保存 HTML。',
     candy: '回答中出现独立数字 21 即计为答对，可在报告中核对原文。',
   }[kind]
+  if (drawingNames[kind]) $('hint').textContent += ` high 和 xhigh 由后台绘图，模型请求最长 ${drawingModelSeconds} 秒。`
   if (autoModel && probe !== probeKinds.includes(lastKind)) {
     const ids = [...$('model').options].map((o) => o.value).filter(Boolean)
     $('model').value = defaultModel(ids)

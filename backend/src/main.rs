@@ -16,10 +16,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("插件身份不匹配".into());
     }
     session.set_call_budgets(
-        [(
-            gateway_plugin_sdk::Stage::Management,
-            cps_codex_candy_eval::MANAGEMENT_TIMEOUT_MS,
-        )]
+        [
+            (
+                gateway_plugin_sdk::Stage::Management,
+                cps_codex_candy_eval::MANAGEMENT_TIMEOUT_MS,
+            ),
+            (
+                gateway_plugin_sdk::Stage::Maintenance,
+                cps_codex_candy_eval::MAINTENANCE_TIMEOUT_MS,
+            ),
+        ]
         .into(),
     )?;
     session.run(cps_codex_candy_eval::plugin()?).await?;

@@ -34,6 +34,7 @@ struct Harness {
     requests: Vec<(Value, Value)>,
     answer: &'static str,
     event: Option<Value>,
+    delta_batches: usize,
     fail: bool,
     fail_state_put: bool,
     end: bool,
@@ -83,10 +84,16 @@ impl Harness {
                     .unwrap();
                 session
                     .set_call_budgets(
-                        [(
-                            Stage::Management,
-                            cps_codex_candy_eval::MANAGEMENT_TIMEOUT_MS,
-                        )]
+                        [
+                            (
+                                Stage::Management,
+                                cps_codex_candy_eval::MANAGEMENT_TIMEOUT_MS,
+                            ),
+                            (
+                                Stage::Maintenance,
+                                cps_codex_candy_eval::MAINTENANCE_TIMEOUT_MS,
+                            ),
+                        ]
                         .into(),
                     )
                     .unwrap();
@@ -123,6 +130,7 @@ impl Harness {
                     if cfg!(feature = "rpc-v7") { 7 } else { 9 }
                 );
                 assert_eq!(call_budgets[&Stage::Management], 170_000);
+                assert_eq!(call_budgets[&Stage::Maintenance], 660_000);
             }
             _ => panic!("plugin did not complete RPC handshake"),
         }
@@ -134,6 +142,7 @@ impl Harness {
             requests: vec![],
             answer: "答案为 21。",
             event: None,
+            delta_batches: 0,
             fail: false,
             fail_state_put: false,
             end: true,
@@ -150,7 +159,13 @@ impl Harness {
         self.sequence += 2;
         let method = if body.is_some() { "POST" } else { "GET" };
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
-        let (rpc, stage, timeout_ms) = if path == "donald.html" {
+        let (rpc, stage, timeout_ms) = if path == "plugin.reconcile" {
+            (
+                "plugin.reconcile",
+                Stage::Maintenance,
+                cps_codex_candy_eval::MAINTENANCE_TIMEOUT_MS,
+            )
+        } else if path == "donald.html" {
             ("management.callback", Stage::PublicManagement, 120_000)
         } else {
             ("management.handle", Stage::Management, self.timeout_ms)
@@ -174,7 +189,7 @@ impl Harness {
                         attempt_id: None,
                         account_id: None,
                         credential_revision: None,
-                        request: Some(Arc::new(RequestContext {
+                        request: (stage != Stage::Maintenance).then(||Arc::new(RequestContext {
                             method: method.into(),
                             uri: format!("/api/plugins/fixture/{path}"),
                             http_version: "HTTP/1.1".into(),
@@ -186,7 +201,7 @@ impl Harness {
                             client_ip: None,
                         })),
                     },
-                    params: json!({"method":method,"path":path,"query":query,"content_type":body.as_ref().map(|_|"application/json"),"headers":[]}),
+                    params: if stage==Stage::Maintenance { json!({}) } else {json!({"method":method,"path":path,"query":query,"content_type":body.as_ref().map(|_|"application/json"),"headers":[]})},
                 },
                 payload: body.map(|v|serde_json::to_vec(&v).unwrap()).unwrap_or_default(),
             },
@@ -195,6 +210,8 @@ impl Harness {
     }
     async fn api(&mut self, path: &str, body: Option<Value>) -> (u64, Value) {
         let call_id = self.send_call(path, body).await;
+        let mut worker = None;
+        let mut ack = None;
         loop {
             let frame =
                 tokio::time::timeout(std::time::Duration::from_secs(20), read_frame(&mut self.io))
@@ -241,11 +258,11 @@ impl Harness {
                     .unwrap();
                 }
                 Message::Suspend { id, epoch } => {
-                    assert_eq!(id, call_id);
+                    assert!(id == call_id || Some(id) == worker);
                     assert!(epoch > 0);
                 }
                 Message::Resume { id, epoch } => {
-                    assert_eq!(id, call_id);
+                    assert!(id == call_id || Some(id) == worker);
                     write_frame(
                         &mut self.io,
                         &Frame::control(Message::Resumed { id, epoch }),
@@ -254,13 +271,28 @@ impl Harness {
                     .unwrap();
                 }
                 Message::CallbackConsumed { parent_id, .. } => {
-                    assert_eq!(parent_id, call_id);
+                    assert!(parent_id == call_id || Some(parent_id) == worker);
+                    // Single-run draw fixture: after state lookup, issue an independent CPS tick.
+                    if path == "api/draw" && worker.is_none() {
+                        tokio::task::yield_now().await;
+                        worker = Some(self.send_call("plugin.reconcile", None).await);
+                    }
                 }
-                Message::Result { result, .. } => {
-                    return (
+                Message::Result { id, result } if Some(id) == worker => {
+                    assert_eq!(result, json!({}));
+                    return ack
+                        .expect("submission must be acknowledged before a slow model finishes");
+                }
+                Message::Result { id, result } => {
+                    assert_eq!(id, call_id);
+                    let response = (
                         result["status"].as_u64().unwrap(),
                         serde_json::from_slice(&frame.payload).unwrap(),
                     );
+                    if worker.is_none() {
+                        return response;
+                    }
+                    ack = Some(response);
                 }
                 _ => panic!("unexpected protocol message"),
             }
@@ -346,16 +378,20 @@ impl Harness {
             }
             "host.model.stream_read" => {
                 let limit = if PROTOCOL_VERSION == 7 {
-                    256 * 1024
+                    1024 * 1024
                 } else {
                     4 * 1024 * 1024
                 };
                 assert_eq!(p["maximum_bytes"], limit);
                 assert!(self.stream_open);
-                if self.end {
+                let end = self.end && self.delta_batches == 0;
+                if end {
                     self.stream_open = false;
                 }
-                let data = if let Some(event) = self.event.take() {
+                let data = if self.delta_batches > 0 {
+                    self.delta_batches -= 1;
+                    json!({"type":"response.output_text.delta","delta":"x","metadata":"a".repeat(96*1024)})
+                } else if let Some(event) = self.event.take() {
                     event
                 } else if self.fail {
                     json!({"type":"response.incomplete"})
@@ -398,7 +434,9 @@ impl Harness {
                         }),
                     }],
                 };
-                (json!({"events":1,"end":self.end}), batch.encode().unwrap())
+                let payload = batch.encode().unwrap();
+                assert!(payload.len() <= limit);
+                (json!({"events":1,"end":end}), payload)
             }
             "host.model.stream_close" => {
                 assert!(
@@ -860,6 +898,129 @@ async fn model_deadline_includes_establishment_and_preserves_failure() {
         assert_eq!(h.requests.len(), 1);
         let (_, saved) = h.api("api/run", Some(identity)).await;
         assert_eq!(saved["run"]["attempts"][0]["status"], "failed");
+    }
+}
+
+#[tokio::test]
+async fn background_drawing_survives_the_browser_deadline_and_reports_its_own_timeout() {
+    for (kind, effort, seconds) in [
+        ("pelican", "high", 599),
+        ("pelican", "xhigh", 601),
+        ("donald", "xhigh", 599),
+        ("donald", "high", 601),
+    ] {
+        let mut h = Harness::connect(WireMode::RawWebSocket, None).await;
+        let mut request = start();
+        request["kind"] = json!(kind);
+        request["effort"] = json!(effort);
+        let (_, body) = h.api("api/start", Some(request)).await;
+        let identity = json!({"id":body["run"]["id"],"slot":body["run"]["slot"]});
+        let batch = json!({"runs":[identity]});
+        h.answer = r#"<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M1 1L2 2"/></svg></body></html>"#;
+        h.end = seconds < 600;
+        h.delays.insert("host.model.stream_read", (seconds, h.end));
+        let (status, body) = h.api("api/draw", Some(batch.clone())).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["results"][0]["status"], "running");
+        let (_, result) = h.api("api/draw-status", Some(batch)).await;
+        let summary = &result["results"][0]["summary"];
+        assert_eq!(summary["status"], "completed");
+        assert_eq!(summary["attempts"][0]["request_id"], "request-1");
+        assert_eq!(summary["has_drawing"], h.end);
+        let (_, full) = h.api("api/run", Some(identity.clone())).await;
+        if h.end {
+            assert!(
+                full["run"]["report"]["html"]
+                    .as_str()
+                    .unwrap()
+                    .contains("M1 1L2 2")
+            );
+        } else {
+            let error = &summary["report"]["error"];
+            assert_eq!(error, "模型请求超时（等待 600 秒）");
+            assert_eq!(*error, full["run"]["attempts"][0]["error"]);
+            assert_eq!(h.stream_closes, 1);
+        }
+        assert_eq!(h.api("api/step", Some(identity)).await.0, 400);
+        assert_eq!(h.requests.len(), 1);
+        assert_eq!(h.requests[0].1["reasoning"]["effort"], effort);
+    }
+}
+
+#[tokio::test]
+async fn drawing_stream_envelopes_do_not_count_as_saved_answer_bytes() {
+    for (kind, mode) in [
+        ("pelican", WireMode::WebSocket),
+        ("pelican", WireMode::Sse),
+        ("candy", WireMode::RawWebSocket),
+    ] {
+        let mut h = Harness::new(mode).await;
+        let mut request = start();
+        request["kind"] = json!(kind);
+        let (_, body) = h.api("api/start", Some(request)).await;
+        let identity = json!({"id":body["run"]["id"],"slot":body["run"]["slot"]});
+        h.answer = "<svg><title>complete</title></svg>";
+        h.delta_batches = 48;
+        let (_, body) = h.api("api/step", Some(identity)).await;
+        let run = &body["run"];
+        assert_eq!(h.requests.len(), 1);
+        if kind == "pelican" {
+            assert_eq!(run["report"]["html"], h.answer);
+            assert_eq!(run["attempts"][0]["status"], "completed");
+            assert_eq!(h.stream_closes, 0);
+        } else {
+            assert_eq!(run["attempts"][0]["error"], "模型响应超过 4 MiB");
+            assert_eq!(h.stream_closes, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_drawing_is_not_scored_and_format_is_distinct_from_storage() {
+    let mut h = Harness::new(WireMode::WebSocket).await;
+    for (kind, fail, answer, expected) in [
+        ("pelican", true, "", "上游模型返回失败或不完整响应"),
+        ("donald", true, "", "上游模型返回失败或不完整响应"),
+        ("pelican", false, "missing", "绘图回答缺少 HTML/SVG"),
+        ("pelican", false, "large", ""),
+        ("pelican", false, "oversize", "绘图回答超过 256 KiB"),
+    ] {
+        let mut request = start();
+        request["kind"] = json!(kind);
+        let (_, body) = h.api("api/start", Some(request)).await;
+        let identity = json!({"id":body["run"]["id"],"slot":body["run"]["slot"]});
+        h.fail = fail;
+        h.answer = answer;
+        if matches!(answer, "large" | "oversize") {
+            let text = format!(
+                "<svg>{}</svg>",
+                " ".repeat(if answer == "large" { 140_000 } else { 262_144 })
+            );
+            h.event = Some(
+                json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]}}),
+            );
+        }
+        let (_, body) = h.api("api/steps", Some(json!({"runs":[identity]}))).await;
+        let r = &body["results"][0]["summary"];
+        let (_, full) = h.api("api/run", Some(identity)).await;
+        if expected.is_empty() {
+            assert_eq!(r["has_drawing"], true);
+            assert!(r["attempts"][0]["storage_note"].is_string());
+            assert_eq!(
+                full["run"]["report"]["html"].as_str().unwrap().len(),
+                140_011
+            );
+        } else {
+            assert!(
+                r["report"]["error"].as_str().unwrap().starts_with(expected),
+                "{r}"
+            );
+            assert_eq!(r["report"], full["run"]["report"]);
+            if fail || answer == "oversize" {
+                assert_eq!(r["attempts"][0]["status"], "failed");
+                assert_eq!(r["report"]["error"], r["attempts"][0]["error"]);
+            }
+        }
     }
 }
 
