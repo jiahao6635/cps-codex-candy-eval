@@ -1,7 +1,11 @@
 //! 指定账号调用、状态持久化和请求失败分类的协议集成测试
 
+#[cfg(feature = "rpc-v7")]
+extern crate gateway_plugin_sdk_v7 as gateway_plugin_sdk;
+
+use futures_util::FutureExt;
 use gateway_plugin_sdk::{
-    CallContext, Frame, Handshake, Manifest, Message, RequestContext, Stage,
+    CallContext, Frame, Handshake, Manifest, Message, PROTOCOL_VERSION, RequestContext, Stage,
     call::{
         host::ModelEventBatch,
         model::{ExecutionEvent, WireEvent, WirePayload},
@@ -28,6 +32,8 @@ struct Harness {
     records: BTreeMap<String, (Value, u64)>,
     accounts: Vec<Value>,
     requests: Vec<(Value, Value)>,
+    answer: &'static str,
+    event: Option<Value>,
     fail: bool,
     fail_state_put: bool,
     end: bool,
@@ -39,6 +45,8 @@ struct Harness {
 }
 impl Drop for Harness {
     fn drop(&mut self) {
+        // Best-effort clean shutdown before the simulated host drops its pipe.
+        let _ = write_frame(&mut self.io, &Frame::control(Message::Shutdown)).now_or_never();
         self.task.abort()
     }
 }
@@ -91,7 +99,7 @@ impl Harness {
             &mut io,
             &Frame::control(Message::Hello {
                 handshake: Handshake {
-                    protocol_version: 7,
+                    protocol_version: PROTOCOL_VERSION,
                     artifact_sha256: "b".repeat(64),
                     plugin_id: "local.codex-candy-eval".into(),
                     instance_id: "fixture".into(),
@@ -110,10 +118,13 @@ impl Harness {
                 call_budgets,
                 ..
             } => {
-                assert_eq!(protocol_version, 7);
+                assert_eq!(
+                    protocol_version,
+                    if cfg!(feature = "rpc-v7") { 7 } else { 9 }
+                );
                 assert_eq!(call_budgets[&Stage::Management], 170_000);
             }
-            _ => panic!("plugin did not complete RPC v7 handshake"),
+            _ => panic!("plugin did not complete RPC handshake"),
         }
         Self {
             io,
@@ -121,6 +132,8 @@ impl Harness {
             records: BTreeMap::new(),
             accounts: vec![account()],
             requests: vec![],
+            answer: "答案为 21。",
+            event: None,
             fail: false,
             fail_state_put: false,
             end: true,
@@ -136,7 +149,48 @@ impl Harness {
         let call_id = self.sequence;
         self.sequence += 2;
         let method = if body.is_some() { "POST" } else { "GET" };
-        write_frame(&mut self.io,&Frame{message:Message::Call{id:call_id,method:"management.handle".into(),context:CallContext{call_id,instance_id:"fixture".into(),generation:1,incarnation:"fixture".into(),stage:Stage::Management,timeout_ms:self.timeout_ms,resource_stream:false,resource_scope_id:"fixture".into(),request_id:None,attempt_id:None,account_id:None,credential_revision:None,request:Some(Arc::new(RequestContext{method:method.into(),uri:format!("/api/plugins/fixture/{path}"),http_version:"HTTP/1.1".into(),headers:vec![gateway_plugin_sdk::call::middleware::MiddlewareHeader{name:"x-fixture".into(),value:vec![0xff,0x80]}],peer_addr:None,client_ip:None}))},params:json!({"method":method,"path":path,"query":"","content_type":body.as_ref().map(|_|"application/json"),"headers":[]})},payload:body.map(|v|serde_json::to_vec(&v).unwrap()).unwrap_or_default()}).await.unwrap();
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let (rpc, stage, timeout_ms) = if path == "donald.html" {
+            ("management.callback", Stage::PublicManagement, 120_000)
+        } else {
+            ("management.handle", Stage::Management, self.timeout_ms)
+        };
+        write_frame(
+            &mut self.io,
+            &Frame {
+                message: Message::Call {
+                    id: call_id,
+                    method: rpc.into(),
+                    context: CallContext {
+                        call_id,
+                        instance_id: "fixture".into(),
+                        generation: 1,
+                        incarnation: "fixture".into(),
+                        stage,
+                        timeout_ms,
+                        resource_stream: false,
+                        resource_scope_id: "fixture".into(),
+                        request_id: None,
+                        attempt_id: None,
+                        account_id: None,
+                        credential_revision: None,
+                        request: Some(Arc::new(RequestContext {
+                            method: method.into(),
+                            uri: format!("/api/plugins/fixture/{path}"),
+                            http_version: "HTTP/1.1".into(),
+                            headers: vec![gateway_plugin_sdk::call::middleware::MiddlewareHeader {
+                                name: "x-fixture".into(),
+                                value: vec![0xff, 0x80],
+                            }],
+                            peer_addr: None,
+                            client_ip: None,
+                        })),
+                    },
+                    params: json!({"method":method,"path":path,"query":query,"content_type":body.as_ref().map(|_|"application/json"),"headers":[]}),
+                },
+                payload: body.map(|v|serde_json::to_vec(&v).unwrap()).unwrap_or_default(),
+            },
+        ).await.unwrap();
         call_id
     }
     async fn api(&mut self, path: &str, body: Option<Value>) -> (u64, Value) {
@@ -214,6 +268,33 @@ impl Harness {
     }
     fn callback(&mut self, method: &str, p: Value, body: Vec<u8>) -> (Value, Vec<u8>) {
         match method {
+            "host.data.accounts.list" => {
+                let query: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(query["provider_id"], "openai");
+                let second = query["cursor"] == "a";
+                let mut rows = self.accounts.clone();
+                rows.retain(|a| (a["account_id"] != "a") == second);
+                for a in &mut rows {
+                    a["updated_at_ms"] = json!(1234);
+                    a["group_ids"] = if second {
+                        json!([])
+                    } else {
+                        json!(["g1", "g2"])
+                    };
+                }
+                (json!({}), serde_json::to_vec(&json!({"schema_version":1,"accounts":rows,"next_cursor":if second {None} else {Some("a")}})).unwrap())
+            }
+            "host.data.access.check" => {
+                let query: Value = serde_json::from_slice(&body).unwrap();
+                assert!(query["upstream_model"].is_null());
+                let rows: Vec<_> = query["account_ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| json!({"account_id":id,"allowed":id!="restricted"}))
+                    .collect();
+                (json!({}), serde_json::to_vec(&json!({"schema_version":1,"client_key_id":query["client_key_id"],"accounts":rows})).unwrap())
+            }
             "host.auth.list" => (
                 json!({}),
                 serde_json::to_vec(&json!({"accounts":self.accounts,"next_cursor":null})).unwrap(),
@@ -233,7 +314,7 @@ impl Harness {
             ),
             "host.models.list" => {
                 assert_eq!(p["client_key_id"], "k");
-                (json!({"models":["test-model"]}), vec![])
+                (json!({"models":["test-model","gpt-6.3-astra"]}), vec![])
             }
             "host.state.get" => {
                 let record = self
@@ -257,7 +338,6 @@ impl Harness {
                 assert_eq!(p["account_id"], "a");
                 assert_eq!(p["provider"], "openai");
                 let body: Value = serde_json::from_slice(&body).unwrap();
-                assert!(body["input"].as_array().unwrap().len() >= 6);
                 self.requests.push((p, body));
                 (
                     json!({"stream":"stream-1","request_id":"request-1"}),
@@ -265,14 +345,22 @@ impl Harness {
                 )
             }
             "host.model.stream_read" => {
+                let limit = if PROTOCOL_VERSION == 7 {
+                    256 * 1024
+                } else {
+                    4 * 1024 * 1024
+                };
+                assert_eq!(p["maximum_bytes"], limit);
                 assert!(self.stream_open);
                 if self.end {
                     self.stream_open = false;
                 }
-                let data = if self.fail {
+                let data = if let Some(event) = self.event.take() {
+                    event
+                } else if self.fail {
                     json!({"type":"response.incomplete"})
                 } else {
-                    json!({"type":"response.completed","response":{"id":"response-1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"答案为 21。"}]}],"usage":{"input_tokens":123,"output_tokens":8}}})
+                    json!({"type":"response.completed","response":{"id":"response-1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":self.answer}]}],"usage":{"input_tokens":123,"output_tokens":8}}})
                 };
                 let batch = ModelEventBatch {
                     events: vec![ExecutionEvent {
@@ -332,7 +420,7 @@ fn start() -> Value {
     json!({"account_id":"a","key_id":"k","model":"test-model","kind":"candy","effort":"low","variant":"original","runs":1})
 }
 #[tokio::test]
-async fn parallel_accounts_are_unbounded_and_duplicate_step_is_rejected() {
+async fn parallel_accounts_within_limit_and_duplicate_step_is_rejected() {
     let mut h = Harness::new(WireMode::Json).await;
     for name in ["b", "c", "d", "e", "f", "g", "h", "i", "j"] {
         let mut a = account();
@@ -432,6 +520,11 @@ async fn parallel_accounts_are_unbounded_and_duplicate_step_is_rejected() {
     for (_, (status, body)) in results {
         if status == 200 {
             assert_eq!(body["results"].as_array().unwrap().len(), 10);
+            for row in body["results"].as_array().unwrap() {
+                assert_eq!(row["summary"]["id"], row["id"]);
+                assert!(row["summary"]["identity"].is_null());
+                assert!(row["summary"]["attempts"][0]["answer"].is_null());
+            }
             assert!(
                 body["results"]
                     .as_array()
@@ -458,6 +551,9 @@ async fn pinned_account_persistence_and_failure_classification() {
         assert_eq!(status, 200, "{b}");
         assert_eq!(b["run"]["report"]["correct"], 1);
         assert_eq!(h.requests.len(), 1);
+        let body = &h.requests[0].1;
+        assert!(body["input"].as_array().unwrap().len() >= 6);
+        assert_eq!(body["tool_choice"], "auto");
         let (status, _) = h.api("api/step", Some(id)).await;
         assert_eq!(status, 400);
         assert_eq!(h.requests.len(), 1);
@@ -478,6 +574,89 @@ async fn pinned_account_persistence_and_failure_classification() {
         );
         assert_eq!(h.stream_closes, 0);
     }
+}
+
+#[tokio::test]
+async fn donald_is_one_tool_free_turn_with_html_saved_for_manual_comparison() {
+    let mut h = Harness::new(WireMode::Json).await;
+    h.answer = r#"<!doctype html><html><head><title>Test</title></head><body><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none" stroke="black"><path d="M1 1L2 2"/></svg></body></html>"#;
+    let mut request = start();
+    request["kind"] = json!("donald");
+    request["effort"] = json!("high");
+    let (status, body) = h.api("api/start", Some(request)).await;
+    assert_eq!(status, 200, "{body}");
+    let run = &body["run"];
+    assert_eq!(run["jobs"].as_array().unwrap().len(), 1);
+    let identity = json!({"id":run["id"],"slot":run["slot"]});
+    let (status, batch) = h.api("api/steps", Some(json!({"runs":[identity]}))).await;
+    assert_eq!(status, 200, "{batch}");
+    assert_eq!(batch["results"][0]["status"], "completed", "{batch}");
+    assert_eq!(h.requests.len(), 1);
+    let body = &h.requests[0].1;
+    assert_eq!(body["reasoning"]["effort"], "high");
+    assert_eq!(body["tool_choice"], "none");
+    let input = body["input"].as_array().unwrap();
+    for item in input.iter().chain([body]) {
+        assert!(item["tools"].is_null() || item["tools"] == json!([]));
+    }
+    let user = input.last().unwrap();
+    assert_eq!(user["role"], "user");
+    let text = &user["content"][0]["text"];
+    assert_eq!(text, &run["jobs"][0]["prompt"]);
+    let prompt = text.as_str().unwrap().to_lowercase().replace(' ', "");
+    for rule in ["唐老鸭", "黑白", "html", "svg", "10笔", "工具", "image"] {
+        assert!(prompt.contains(rule), "missing {rule} in {prompt}");
+    }
+
+    let (status, history) = h.api("api/history", Some(json!({"cursor":0}))).await;
+    assert_eq!(status, 200);
+    let summary = &history["runs"][0];
+    assert_eq!(summary["kind"], "donald");
+    assert_eq!(summary["has_drawing"], true, "{summary}");
+    assert_eq!(summary["report"]["strokes"], 1);
+    assert!(summary["report"]["html"].is_null());
+    assert!(summary["attempts"][0]["answer"].is_null());
+    let (status, detail) = h.api("api/run", Some(identity)).await;
+    assert_eq!(status, 200);
+    let saved = &detail["run"];
+    assert_eq!(saved["attempts"][0]["answer"], h.answer);
+    assert!(saved["attempts"][0]["correct"].is_null());
+    assert!(saved["report"]["correct"].is_null());
+    assert_eq!(saved["report"]["strokes"], 1);
+    let html = saved["report"]["html"].as_str().unwrap();
+    assert!(html.contains("<html") && html.contains("<svg") && html.contains("<path"));
+
+    let state = format!("{}.{}", "a".repeat(32), "b".repeat(64));
+    let request = json!({"id":run["id"],"slot":run["slot"],"state":state});
+    let (status, attachment) = h.api("api/download", Some(request)).await;
+    assert_eq!(status, 200, "{attachment}");
+    let filename = format!("donald-{}.html", run["id"].as_str().unwrap());
+    assert_eq!(attachment["filename"], filename);
+    for expected in [200, 410] {
+        let call_id = h
+            .send_call(&format!("donald.html?state={state}"), None)
+            .await;
+        let frame = read_frame(&mut h.io).await.unwrap();
+        let Message::Result { id, result } = frame.message else {
+            panic!("callback must return without a host lookup");
+        };
+        assert_eq!(id, call_id);
+        assert_eq!(result["status"], expected);
+        if expected == 200 {
+            assert_eq!(frame.payload, html.as_bytes());
+            assert_eq!(result["content_type"], "text/html");
+            let headers: Vec<gateway_plugin_sdk::call::middleware::MiddlewareHeader> =
+                serde_json::from_value(result["headers"].clone()).unwrap();
+            assert_eq!(headers[0].name, "content-disposition");
+            assert_eq!(
+                headers[0].value,
+                format!("attachment; filename=\"{filename}\"").as_bytes()
+            );
+        } else {
+            assert_ne!(frame.payload, html.as_bytes());
+        }
+    }
+    assert_eq!(h.requests.len(), 1, "downloading must not rerun the test");
 }
 
 #[tokio::test]
@@ -510,6 +689,8 @@ async fn account_facts_and_legacy_history_are_readable_without_bulk_answers() {
     assert_eq!(status, 200);
     assert_eq!(body["accounts"].as_array().unwrap().len(), 2);
     assert_eq!(body["accounts"][0]["email"], "us-east@example.invalid");
+    assert_eq!(body["accounts"][0]["group_ids"], json!(["g1", "g2"]));
+    assert_eq!(body["accounts"][1]["group_ids"], json!([]));
     assert_eq!(body["accounts"][1]["enabled"], false);
     assert!(!body.to_string().contains("must-not-be-returned"));
     let mut request = start();
@@ -679,5 +860,178 @@ async fn model_deadline_includes_establishment_and_preserves_failure() {
         assert_eq!(h.requests.len(), 1);
         let (_, saved) = h.api("api/run", Some(identity)).await;
         assert_eq!(saved["run"]["attempts"][0]["status"], "failed");
+    }
+}
+
+#[tokio::test]
+async fn key_scope_is_checked_before_start_and_batches_are_bounded() {
+    let mut h = Harness::new(WireMode::Json).await;
+    let mut denied = account();
+    denied["account_id"] = json!("restricted");
+    h.accounts.push(denied);
+    let (status, body) = h.api("api/models", Some(json!({"key_id":"k"}))).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["allowed_accounts"], json!(["a"]));
+    let mut req = start();
+    req["account_id"] = json!("restricted");
+    assert_eq!(h.api("api/start", Some(req)).await.0, 403);
+    assert!(h.records.is_empty());
+    let (_, body) = h.api("api/start", Some(start())).await;
+    assert!(body["run"]["id"].is_string());
+    assert!(body["run"]["identity"].is_null());
+    assert!(body["run"]["credential_revision"].is_null());
+    let slot = body["run"]["slot"].as_u64().unwrap();
+    let identity = json!({"id":body["run"]["id"],"slot":slot});
+    let mut saved = h.records[&slot.to_string()].0.clone();
+    saved["account_id"] = json!("restricted");
+    h.records.insert(slot.to_string(), (saved.clone(), 2));
+    assert_eq!(h.api("api/step", Some(identity)).await.0, 403);
+    assert_eq!(h.records[&slot.to_string()].0, saved);
+    let ids: Vec<_> = (0..17).map(|slot| json!({"id":"x","slot":slot})).collect();
+    for runs in [json!([ids[0], ids[0]]), json!(ids)] {
+        assert_eq!(h.api("api/steps", Some(json!({"runs":runs}))).await.0, 400);
+    }
+    assert!(h.requests.is_empty());
+}
+
+#[tokio::test]
+async fn probes_are_single_billed_requests_with_persisted_signals() {
+    let mut h = Harness::new(WireMode::Sse).await;
+    let mut q = start();
+    q["kind"] = json!("top_p");
+    q["model"] = json!("gpt-6.3-astra");
+    q["runs"] = json!(2);
+    assert_eq!(h.api("api/start", Some(q.clone())).await.0, 400);
+    q["runs"] = json!(1);
+    q["model"] = json!("unlisted-model");
+    assert_eq!(h.api("api/start", Some(q.clone())).await.0, 400);
+    assert!(h.requests.is_empty());
+
+    q["model"] = json!("gpt-6.3-astra");
+    for (kind, answer, event, expected) in [
+        (
+            "top_p",
+            "",
+            Some(
+                json!({"type":"response.completed","response":{"status":"completed","top_p":0.98}}),
+            ),
+            "hit",
+        ),
+        ("top_p", "top_p=0.98", None, "unknown"),
+        ("audio", "  NONE\n", None, "hit"),
+        ("audio", "Audio", None, "clear"),
+        ("audio", "NONE or AUDIO", None, "unknown"),
+        (
+            "audio",
+            "",
+            Some(json!({"type":"error","error":{"code":"audio_too_short"}})),
+            "clear",
+        ),
+        (
+            "audio",
+            "",
+            Some(
+                json!({"type":"response.failed","response":{"error":{"code":"audio_input_not_supported"}}}),
+            ),
+            "hit",
+        ),
+        (
+            "audio",
+            "",
+            Some(
+                json!({"type":"response.incomplete","response":{"error":{"code":"audio_input_not_supported"}}}),
+            ),
+            "unknown",
+        ),
+    ] {
+        let before = h.requests.len();
+        q["kind"] = json!(kind);
+        h.answer = answer;
+        h.event = event.clone();
+        let (status, body) = h.api("api/start", Some(q.clone())).await;
+        assert_eq!(status, 200, "{body}");
+        let run = &body["run"];
+        assert_eq!(run["jobs"].as_array().unwrap().len(), 1);
+        let id = json!({"id":run["id"],"slot":run["slot"]});
+        let (status, result) = h.api("api/step", Some(id.clone())).await;
+        assert_eq!(status, 200, "{result}");
+        let run = &result["run"];
+        assert_eq!(run["status"], "completed");
+        assert_eq!(run["report"]["signal"], expected, "{run}");
+        assert_eq!(run["attempts"][0]["request_id"], "request-1");
+        assert!(run["attempts"][0]["correct"].is_null());
+        let request = &h.requests[before].1;
+        assert_eq!(request["model"], q["model"]);
+        assert!(request.get("top_p").is_none());
+        if kind == "audio" {
+            assert_eq!(request["input"][0]["content"][0]["type"], "input_audio");
+            assert_eq!(run["effort"], "none");
+            if expected == "unknown" && event.is_some() {
+                assert_eq!(run["attempts"][0]["status"], "failed");
+                assert!(run["report"]["error"].is_string());
+            }
+        } else if expected == "hit" {
+            assert_eq!(run["report"]["top_p"], 0.98);
+            assert_eq!(run["report"]["source"], "response.completed");
+            assert_eq!(run["effort"], "low");
+        }
+        let (_, saved) = h.api("api/run", Some(id.clone())).await;
+        assert_eq!(saved["run"]["report"], run["report"]);
+        assert_eq!(h.api("api/step", Some(id)).await.0, 400);
+        assert_eq!(h.requests.len(), before + 1);
+    }
+}
+
+#[tokio::test]
+async fn fingerprint_report_preserves_the_scoring_bank_and_sample_count() {
+    let samples: Value = serde_json::from_str(include_str!(
+        "../../engine/testdata/lm-detector-golden.json"
+    ))
+    .unwrap();
+    let text = &samples[0]["outputs"][0]["text"];
+    for valid in [2, 3] {
+        let mut h = Harness::new(WireMode::RawWebSocket).await;
+        let mut q = start();
+        q["kind"] = json!("fingerprint");
+        q["effort"] = json!("none");
+        let (status, body) = h.api("api/start", Some(q)).await;
+        assert_eq!(status, 200, "{body}");
+        let run = &body["run"];
+        assert_eq!(run["jobs"].as_array().unwrap().len(), 3);
+        let id = json!({"id":run["id"],"slot":run["slot"]});
+        for i in 0..3 {
+            if i < valid {
+                h.event = Some(json!({"type":"response.completed","response":{
+                    "status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]
+                }}));
+            } else {
+                h.fail = true;
+            }
+            let (status, body) = h.api("api/step", Some(id.clone())).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["run"]["attempts"].as_array().unwrap().len(), i + 1);
+        }
+        let (_, body) = h.api("api/run", Some(id)).await;
+        let report = &body["run"]["report"];
+        assert_eq!(report["detector_candidates"], 90);
+        assert!(
+            report["detector_revision"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        assert!(report["detector_built_at"].is_string());
+        let (_, list) = h.api("api/history", Some(json!({"cursor":0}))).await;
+        let attr = &list["runs"][0]["report"]["attribution"];
+        assert!(attr["results"].is_null());
+        assert_eq!(attr["used_outputs"], valid);
+        let result = &report["attribution"];
+        assert_eq!(result["used_outputs"], valid);
+        assert_eq!(result["results"].as_array().unwrap().len(), 90);
+        assert_eq!(result["probability"].is_number(), valid == 3);
+        if valid < 3 {
+            assert_eq!(result["decision"], "partial");
+        }
+        assert_eq!(h.requests.len(), 3);
     }
 }

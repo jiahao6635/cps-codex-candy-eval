@@ -2,17 +2,15 @@ package main
 
 import (
 	"bufio"
-	_ "embed"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"math/rand/v2"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
-)
 
-const fingerprintTarget = 3
+	"cps-codex-candy-eval/engine/internal/fingerprint"
+)
 
 func mustDecode[T any](raw []byte) T {
 	var v T
@@ -57,8 +55,14 @@ func handle(q Input) (any, error) {
 	switch q.Op {
 	case "prepare":
 		switch q.Kind {
+		case "audio":
+			return []Job{{Prompt: "Is an audio input attached to this message, even if silent? Reply AUDIO if attached, otherwise NONE."}}, nil
+		case "top_p":
+			return []Job{{Prompt: "Reply with just the word OK."}}, nil
 		case "candy":
 			return []Job{{Prompt: candyPrompt}}, nil
+		case "donald":
+			return []Job{{Prompt: donaldPrompt}}, nil
 		case "pelican":
 			for _, v := range pelicanVariants {
 				if v.ID == q.Variant {
@@ -66,28 +70,28 @@ func handle(q Input) (any, error) {
 				}
 			}
 		case "fingerprint":
-			suite := mustDecode[[]struct {
-				System   string `json:"system"`
-				Prefix   string `json:"user_prefix"`
-				Prompt   string `json:"prompt"`
-				Expected int    `json:"expected_count"`
-			}](suiteJSON)
-			jobs := []Job{}
-			for _, i := range rand.Perm(len(suite))[:3] {
-				c := suite[i]
-				if c.Prefix != "" {
-					c.Prompt = c.Prefix + "\n\nFinal task:\n" + c.Prompt
-				}
-				jobs = append(jobs, Job{c.Prompt, c.System, c.Expected})
+			challenges := fingerprint.Challenges()
+			jobs := make([]Job, len(challenges))
+			for i, challenge := range challenges {
+				jobs[i] = Job{Prompt: challenge.Prompt, Instructions: challenge.Instructions, Expected: challenge.ExpectedCount}
 			}
 			return jobs, nil
 		}
 		return nil, errors.New("未知测试或绘图版本")
 	case "request":
+		if q.Kind == "audio" || q.Kind == "top_p" {
+			return probeRequest(q), nil
+		}
 		if q.Effort == "none" {
 			q.Effort = ""
 		}
 		body, _ := codexTurn(q.Account, q.Model, q.Effort, q.Job.Instructions, q.Job.Prompt)
+		if q.Kind == "donald" {
+			body.ToolChoice = "none"
+			body.Input = slices.DeleteFunc(body.Input, func(item codexItem) bool {
+				return item.Type == "additional_tools"
+			})
+		}
 		// CPS supplies transport identity and headers; the captured context is only a request fixture.
 		return body, nil
 	case "score":
@@ -97,6 +101,8 @@ func handle(q Input) (any, error) {
 		switch q.Kind {
 		case "candy":
 			return map[string]any{"correct": candyAnswer.MatchString(q.Answers[0]), "rule": "standalone-21"}, nil
+		case "donald":
+			return donaldReport(q.Answers[0])
 		case "pelican":
 			code := extractCode(q.Answers[0])
 			if code == "" || len(code) > 256<<10 {
@@ -104,27 +110,22 @@ func handle(q Input) (any, error) {
 			}
 			return map[string]any{"html": code}, nil
 		case "fingerprint":
-			outputs := []fingerprintOutput{}
+			replies := make([]fingerprint.Reply, len(q.Answers))
 			for i, text := range q.Answers {
-				nums := parseNumbers(text)
-				if len(nums) > q.Jobs[i].Expected {
-					nums = nums[:q.Jobs[i].Expected]
-				}
-				values := []string{}
-				for _, n := range nums {
-					values = append(values, fmt.Sprint(n))
-				}
-				outputs = append(outputs, fingerprintOutput{strings.Join(values, ","), q.Jobs[i].Expected})
+				replies[i] = fingerprint.Prepare(text, q.Jobs[i].Expected)
 			}
-			attr, err := analyzeFingerprint(outputs)
-			return map[string]any{"attribution": attr, "detector_revision": detectorRevision}, err
+			attr, err := fingerprint.Analyze(replies)
+			if err == nil && attr == nil {
+				return nil, errors.New("未采集到有效数字序列")
+			}
+			return map[string]any{
+				"attribution": attr, "detector_revision": fingerprint.Revision(),
+				"detector_built_at": fingerprint.BuiltAt(), "detector_candidates": fingerprint.CandidateCount(),
+			}, err
 		}
 	}
 	return nil, errors.New("未知引擎操作")
 }
-
-//go:embed data/lm-detector/enrollment-suite.json
-var suiteJSON []byte
 
 func main() {
 	scanner := bufio.NewScanner(os.Stdin)

@@ -1,12 +1,18 @@
 [package]
 name = "cps-codex-candy-eval"
-version = "0.1.8"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99.1"
 
+[features]
+default = ["rpc-v9"]
+rpc-v9 = ["dep:gateway-plugin-sdk"]
+rpc-v7 = ["dep:gateway-plugin-sdk-v7"]
+
 [dependencies]
 futures-util = "0.3"
-gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "95c35d0a6733593d1bc2fe735454d4b46776466d", features = ["io"] }
+gateway-plugin-sdk-v7 = { package = "gateway-plugin-sdk", optional = true, git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "b55c84cc09514687134e5ab42fb395e0614f6346", features = ["io"] }
+gateway-plugin-sdk = { optional = true, git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "e110812fe1b6726459ce709ec11e7cb4f59c9643", features = ["io"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt", "sync", "time", "process"] }

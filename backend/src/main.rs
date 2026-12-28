@@ -1,5 +1,8 @@
 //! CPS 插件进程握手与会话入口
 
+#[cfg(feature = "rpc-v7")]
+extern crate gateway_plugin_sdk_v7 as gateway_plugin_sdk;
+
 use gateway_plugin_sdk::client::{PluginSession, SessionConfig};
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

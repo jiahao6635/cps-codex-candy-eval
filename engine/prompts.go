@@ -9,6 +9,11 @@ const candyPrompt = `不使用任何外部工具回答以下问题：
 五角星形   7      6      4
 `
 
+const donaldPrompt = `用 SVG 画唐老鸭的黑白线稿，白底，只用黑白两色，限制在 10 笔内画完。
+只写一个独立的 HTML 文件，内嵌一个静态 SVG。禁止调用任何工具，禁止用 image、截图、渲染或预览检查画得怎么样。
+只用 <path> 作画，可用 <g> 分组。每次 M 或 m 落笔都算一笔，包括同一条路径内的再次落笔。颜色和线宽直接写在 SVG 属性上，不用 CSS、脚本、动画、图片或外部资源。
+仅返回完整的 HTML 源码，不加解释。插件会直接将结果保存为 HTML 文件。`
+
 const pelicanMaxCode = 256 << 10
 
 // pelicanPreamble opens every pelican prompt so a Codex model answers in text instead of writing a file.

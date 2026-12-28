@@ -1,11 +1,17 @@
 //! 管理路由、测试计划与逐题状态持久化
 
+#[cfg(feature = "rpc-v7")]
+extern crate gateway_plugin_sdk_v7 as gateway_plugin_sdk;
+
+mod download;
 mod engine;
 mod host;
+mod probe;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::management::*,
-    client::{AuthorError, ComposedPlugin, PluginBuilder, TypedCall, TypedReply},
+    client::{AuthorError, ComposedPlugin, PluginBuilder, TypedCall, TypedReply, methods},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,15 +33,37 @@ pub(crate) fn now() -> u64 {
 }
 struct Service {
     engine: engine::Engine,
+    downloads: download::Downloads,
     lock: Mutex<()>,
     slots: Vec<Mutex<()>>,
+    active: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+// Different browser tabs can advance distinct runs for the same account.
+// Drop releases the reservation on every exit path, including cancellation.
+struct Reservation<'a>(&'a Service, String);
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.0.active.lock().unwrap().remove(&self.1);
+    }
+}
+fn reserve<'a>(service: &'a Service, id: &str) -> Result<Reservation<'a>, PluginFault> {
+    let mut active = service.active.lock().unwrap();
+    if active.len() >= 16 || !active.insert(id.into()) {
+        return Err(PluginFault::new(
+            ErrorCode::Conflict,
+            "该账号正在测试或并行请求已达上限，请稍后继续",
+        ));
+    }
+    Ok(Reservation(service, id.into()))
 }
 pub fn plugin() -> Result<ComposedPlugin, Box<dyn std::error::Error>> {
     let engine = engine::Engine::bundled()?;
     Ok(build(Arc::new(Service {
         engine,
+        downloads: Default::default(),
         lock: Mutex::new(()),
         slots: (0..SLOTS).map(|_| Mutex::new(())).collect(),
+        active: Default::default(),
     }))?)
 }
 fn build(service: Arc<Service>) -> Result<ComposedPlugin, AuthorError> {
@@ -46,6 +74,7 @@ fn build(service: Arc<Service>) -> Result<ComposedPlugin, AuthorError> {
             ("GET", "api/history"),
             ("POST", "api/history"),
             ("POST", "api/run"),
+            ("POST", "api/download"),
             ("POST", "api/start"),
             ("POST", "api/step"),
             ("POST", "api/steps"),
@@ -78,17 +107,47 @@ fn build(service: Arc<Service>) -> Result<ComposedPlugin, AuthorError> {
         pages: vec![ManagementPage {
             id: "candy-eval".into(),
             title: "Codex 能力测试".into(),
-            description: Some("糖果题、模型指纹、画鹈鹕".into()),
+            description: Some("按账号比较糖果题、模型指纹、音频输入、top_p 与绘图结果".into()),
             entry: "web/index.html".into(),
             icon: None,
         }],
-        callbacks: vec![],
+        callbacks: vec![ManagementCallback {
+            path: download::PATH.into(),
+            response_content_types: vec!["text/html".into(), "text/plain".into()],
+        }],
     };
-    PluginBuilder::from_json(include_bytes!("../../plugin.json"))?.management(registration,move |call|{let s=service.clone();async move {
- let result=dispatch(&s,&call).await;
- let (status,body)=match result {Ok(v)=>(200,v),Err(e)=>(match e.code {ErrorCode::Conflict=>409,ErrorCode::PermissionDenied|ErrorCode::Rejected=>403,_=>400},json!({"error":{"message":e.message.chars().take(400).collect::<String>(),"code":e.code}}))};
- Ok(TypedReply::new(ManagementResponse{status,content_type:"application/json".into(),headers:vec![]}).with_payload(serde_json::to_vec(&body).map_err(|_|fault("响应编码失败"))?))
- }})?.build()
+    let callback_service = service.clone();
+    PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
+        .on(methods::MANAGEMENT_CALLBACK, move |call| {
+            let s = callback_service.clone();
+            async move { Ok(s.downloads.take(&call.request).await) }
+        })?
+        .management(registration, move |call| {
+            let s = service.clone();
+            async move {
+                let (status, mut body) = match dispatch(&s, &call).await {
+                    Ok(v) => (200, v),
+                    Err(e) => {
+                        let status = match e.code {
+                            ErrorCode::Conflict => 409,
+                            ErrorCode::PermissionDenied | ErrorCode::Rejected => 403,
+                            _ => 400,
+                        };
+                        (status, json!({"error":{"message":e.message.chars().take(400).collect::<String>(),"code":e.code}}))
+                    }
+                };
+                if let Some(run) = body.get_mut("run").and_then(Value::as_object_mut) {
+                    run.remove("identity");
+                    run.remove("credential_revision");
+                }
+                Ok(TypedReply::new(ManagementResponse {
+                    status,
+                    content_type: "application/json".into(),
+                    headers: vec![],
+                }).with_payload(serde_json::to_vec(&body).map_err(|_| fault("响应编码失败"))?))
+            }
+        })?
+        .build()
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,11 +162,20 @@ struct Start {
 }
 impl Start {
     fn validate(&self) -> Result<(), PluginFault> {
-        if !["candy", "fingerprint", "pelican"].contains(&self.kind.as_str())
+        if ![
+            "candy",
+            "fingerprint",
+            "pelican",
+            "donald",
+            "audio",
+            "top_p",
+        ]
+        .contains(&self.kind.as_str())
             || !["none", "minimal", "low", "medium", "high", "xhigh"]
                 .contains(&self.effort.as_str())
             || !["original", "all-in-one"].contains(&self.variant.as_str())
             || !(1..=10).contains(&self.runs)
+            || (matches!(self.kind.as_str(), "audio" | "top_p") && self.runs != 1)
             || self.model.is_empty()
             || self.model.len() > 200
             || self.model.chars().any(char::is_control)
@@ -172,12 +240,16 @@ async fn read_histories(
     h: &gateway_plugin_sdk::client::HostClient,
     slots: &[usize],
 ) -> Result<Vec<(usize, Value, u64)>, PluginFault> {
-    let mut rows = vec![];
-    for &slot in slots {
-        if let Some((r, v)) = host::read(h, slot).await? {
-            rows.push((slot, r, v))
-        }
-    }
+    let mut rows: Vec<_> = stream::iter(slots.iter().copied())
+        .map(|slot| async move {
+            host::read(h, slot)
+                .await
+                .map(|item| item.map(|(r, v)| (slot, r, v)))
+        })
+        .buffered(8)
+        .try_filter_map(futures_util::future::ok)
+        .try_collect()
+        .await?;
     rows.sort_by_key(|(_, r, _)| std::cmp::Reverse(r["created_at"].as_u64().unwrap_or(0)));
     Ok(rows)
 }
@@ -212,8 +284,36 @@ fn history_summary(mut run: Value) -> Value {
     );
     if let Some(report) = run["report"].as_object_mut() {
         report.remove("html");
+        if let Some(attr) = report.get_mut("attribution").and_then(Value::as_object_mut) {
+            attr.remove("results");
+            attr.remove("sequence");
+            attr.remove("diagnostics");
+        }
     }
     run
+}
+async fn check_scope(
+    h: &gateway_plugin_sdk::client::HostClient,
+    key: &str,
+    id: &str,
+    model: &str,
+) -> Result<(), PluginFault> {
+    if !host::models(h, key).await?["models"]
+        .as_array()
+        .is_some_and(|models| models.iter().any(|m| m == model))
+    {
+        return Err(fault("所选 Key 无法使用此模型"));
+    }
+    if host::allowed_accounts(h, key, vec![id.into()])
+        .await?
+        .is_empty()
+    {
+        return Err(PluginFault::new(
+            ErrorCode::PermissionDenied,
+            "所选 Key 无权访问此账号",
+        ));
+    }
+    Ok(())
 }
 async fn dispatch(s: &Service, c: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault> {
     let max_payload = if c.request.path == "api/steps" {
@@ -226,10 +326,11 @@ async fn dispatch(s: &Service, c: &TypedCall<ManagementRequest>) -> Result<Value
     }
     let h = &c.host;
     match (c.request.method.as_str(), c.request.path.as_str()) {
-        ("GET", "api/bootstrap") => {
-            Ok(json!({"accounts":host::list(h,true).await?,"keys":host::list(h,false).await?}))
-        }
-        ("POST", "api/models") => host::models(h, &input::<Key>(c)?.key_id).await,
+        ("GET", "api/bootstrap") => Ok(
+            json!({"accounts":host::accounts_with_groups(h).await?,"keys":host::list(h,false).await?}),
+        ),
+        ("POST", "api/models") => host::catalog(h, &input::<Key>(c)?.key_id).await,
+        ("POST", "api/download") => s.downloads.prepare(c).await,
         ("GET", "api/history") => Ok(
             json!({"runs":histories(h).await?.into_iter().map(|(_,r,_)|history_summary(r)).collect::<Vec<_>>(),"limit":SLOTS}),
         ),
@@ -250,21 +351,22 @@ async fn dispatch(s: &Service, c: &TypedCall<ManagementRequest>) -> Result<Value
             if q.slot >= SLOTS {
                 return Err(fault("历史槽位无效"));
             }
-            let (mut run, _) = host::read(h, q.slot)
+            let (run, _) = host::read(h, q.slot)
                 .await?
                 .ok_or_else(|| fault("历史记录不存在"))?;
             if run["id"] != q.id {
                 return Err(fault("此历史记录已被覆盖，请刷新列表"));
             }
-            let fields = run.as_object_mut().unwrap();
-            for key in ["identity", "credential_revision"] {
-                fields.remove(key);
-            }
             Ok(json!({"run":run}))
         }
         ("POST", "api/start") => {
-            let q: Start = input(c)?;
+            let mut q: Start = input(c)?;
             q.validate()?;
+            match q.kind.as_str() {
+                "audio" => q.effort = "none".into(),
+                "top_p" => q.effort = "low".into(),
+                _ => {}
+            }
             let account = host::list(h, true)
                 .await?
                 .into_iter()
@@ -277,12 +379,7 @@ async fn dispatch(s: &Service, c: &TypedCall<ManagementRequest>) -> Result<Value
             {
                 return Err(fault("请选择已启用的 Client Key"));
             }
-            if !host::models(h, &q.key_id).await?["models"]
-                .as_array()
-                .is_some_and(|m| m.iter().any(|m| m == &q.model))
-            {
-                return Err(fault("所选 Key 无法使用此模型"));
-            }
+            check_scope(h, &q.key_id, &q.account_id, &q.model).await?;
             let jobs = s
                 .engine
                 .query(json!({"op":"prepare","kind":q.kind,"variant":q.variant}))
@@ -358,14 +455,21 @@ async fn dispatch(s: &Service, c: &TypedCall<ManagementRequest>) -> Result<Value
         }
         ("POST", "api/steps") => {
             let batch: Batch = input(c)?;
-            if batch.runs.is_empty() || batch.runs.len() > SLOTS {
-                return Err(fault("测试账号数量无效"));
+            let mut slots = std::collections::HashSet::new();
+            if batch.runs.is_empty()
+                || batch.runs.len() > 16
+                || batch.runs.iter().any(|r| !slots.insert(r.slot))
+            {
+                return Err(fault("每批仅支持 1–16 个不同的测试轮次"));
             }
             let results =
                 futures_util::future::join_all(batch.runs.into_iter().map(|q| async move {
                     let id = q.id.clone();
                     match step(s, h, q, false).await {
-                        Ok(v) => json!({"id":id,"status":v["run"]["status"]}),
+                        Ok(mut v) => {
+                            let summary = history_summary(v["run"].take());
+                            json!({"id":id,"status":summary["status"],"summary":summary})
+                        }
                         Err(e) => json!({"id":id,"error":e.message}),
                     }
                 }))
@@ -396,7 +500,7 @@ async fn step(
     if stop {
         if r["status"] != "completed" {
             r["status"] = json!("stopped");
-            host::write(h, q.slot, &r, Some(version)).await?
+            host::write(h, q.slot, &r, Some(version)).await?;
         }
         return Ok(json!({"run":r}));
     }
@@ -405,6 +509,17 @@ async fn step(
             "测试不在可继续状态；中断的请求需停止后重新创建，以避免重复计费",
         ));
     }
+    let account_id = r["account_id"]
+        .as_str()
+        .ok_or_else(|| fault("缺少账号 ID"))?;
+    let _reservation = reserve(s, account_id)?;
+    check_scope(
+        h,
+        r["key_id"].as_str().ok_or_else(|| fault("缺少原 Key"))?,
+        account_id,
+        r["model"].as_str().ok_or_else(|| fault("缺少原模型"))?,
+    )
+    .await?;
     let account = host::auth(
         h,
         "host.auth.get_runtime",
@@ -432,13 +547,17 @@ async fn step(
     if job.is_null() {
         return Err(fault("测试题目不存在"));
     }
-    let body=s.engine.query(json!({"op":"request","account":r["account_id"],"model":r["model"],"effort":if r["kind"]=="fingerprint" {json!("none")}else{r["effort"].clone()},"job":job})).await?;
+    let body = s
+        .engine
+        .query(json!({
+            "op":"request","kind":r["kind"],"account":r["account_id"],"model":r["model"],
+            "effort":if r["kind"]=="fingerprint" {json!("none")}else{r["effort"].clone()},
+            "job":job
+        }))
+        .await?;
     r["status"] = json!("running");
-    host::write(h, q.slot, &r, Some(version)).await?;
-    version = host::read(h, q.slot)
-        .await?
-        .ok_or_else(|| fault("状态消失"))?
-        .1;
+    // Bind the final compare-and-swap to our own write, even across CPS nodes.
+    version = host::write(h, q.slot, &r, Some(version)).await?;
     let began = now();
     let result = host::execute(h, &r, body).await;
     let mut attempt =
@@ -448,8 +567,14 @@ async fn step(
             attempt["request_id"] = json!(id);
             attempt["response_id"] = out.response_id;
             attempt["usage"] = out.usage;
+            if matches!(r["kind"].as_str(), Some("audio" | "top_p"))
+                && let Some((value, source)) = out.sampling
+            {
+                attempt["top_p"] = json!(value);
+                attempt["source"] = json!(source);
+            }
             let limit = match r["kind"].as_str() {
-                Some("candy") => 8192,
+                Some("candy" | "audio" | "top_p") => 8192,
                 Some("fingerprint") => 64000,
                 _ => 262144,
             };
@@ -462,9 +587,9 @@ async fn step(
         }
         Ok((id, Err(e))) => {
             attempt["request_id"] = json!(id);
-            attempt["error"] = json!(e.message.chars().take(400).collect::<String>())
+            probe::record_failure(&r["kind"], &mut attempt, &e)
         }
-        Err(e) => attempt["error"] = json!(e.message.chars().take(400).collect::<String>()),
+        Err(e) => probe::record_failure(&r["kind"], &mut attempt, &e),
     }
     if r["kind"] == "candy" && attempt["status"] == "completed" {
         let result = s
@@ -486,6 +611,8 @@ async fn step(
         if r["kind"] == "candy" {
             let attempts = r["attempts"].as_array().unwrap();
             r["report"] = json!({"correct":attempts.iter().filter(|a|a["correct"]==true).count(),"valid":attempts.iter().filter(|a|a["status"]=="completed").count(),"total":attempts.len()});
+        } else if matches!(r["kind"].as_str(), Some("audio" | "top_p")) {
+            r["report"] = probe::report(&r["kind"], &r["model"], &r["attempts"][0]);
         } else {
             r["report"] = match s
                 .engine

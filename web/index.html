@@ -1,22 +1,97 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Codex 能力测试</title><link rel="stylesheet" href="app.css"></head><body>
-<main><header><div><p class="eyebrow">CPS / CODEX EVAL</p><h1>Codex 能力测试</h1><p>用一道题、一组指纹和一幅画，观察账号的实际表现。</p></div><span class="badge">v0.1.6</span></header>
-<div class="notice">测试消耗所选 Key 与账号额度。每题使用新的 Codex 上下文；结果用于比较行为，无法证明模型身份或账号降智。</div>
-<div class="layout"><section class="panel"><h2>配置测试</h2><form id="config">
-<label>测试类型<select id="kind"><option value="candy">糖果题 · 答案检查</option><option value="fingerprint">模型指纹 · 3 道挑战</option><option value="pelican">画鹈鹕 · 视觉比较</option></select></label>
-<label>Client Key<select id="key" required><option value="">请选择</option></select></label>
-<label>模型<select id="model" required><option value="">先选择 Client Key</option></select></label>
-<label id="effort-label">推理强度<select id="effort"><option value="none">默认</option><option value="minimal">minimal</option><option value="low" selected>low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
-<label id="runs-label">每账号次数<input id="runs" type="number" min="1" max="10" value="1" required></label>
-<label id="variant-label" hidden>绘图版本<select id="variant"><option value="original">原版 · 鹈鹕骑车</option><option value="all-in-one">多合一 · 复杂场景</option></select></label>
-<p id="hint" class="muted">糖果题按回答中是否出现独立数字 21 评分，展开原文核对结论</p>
-<button id="start" type="submit">测试选中的账号</button><button id="pause" type="button" class="secondary" disabled>本题完成后暂停</button>
-</form></section><section class="panel account-panel">
-<div class="section-head"><h2>账号与测试结果 <span id="count" class="muted"></span></h2><button id="refresh" class="secondary" type="button">刷新</button></div>
-<div class="filters"><label>查找账号<input id="account-search" type="search" placeholder="名称、邮箱或账号 ID"></label><label>历史范围<select id="history-scope"><option value="current">当前测试类型</option><option value="all">全部测试</option></select></label></div>
-<div class="filters account-filters"><label>筛选账号<select id="account-filter"><option value="all">全部账号</option><option value="enabled">仅已启用</option><option value="wrong">最近答错</option><option value="failed">最近请求失败</option><option value="untested">当前类型未测试</option></select></label><label>排序方式<select id="account-sort"><option value="default">默认顺序</option><option value="recent">最近测试时间</option><option value="rate">正确率从低到高</option></select></label></div>
-<div class="selection-bar"><label class="check"><input type="checkbox" id="all"> 全选当前可用账号</label><span id="selected-count" class="muted">已选 0 个</span></div>
-<div id="progress-panel" class="progress-panel"><span id="progress-spinner" class="spinner" aria-hidden="true" hidden></span><div><p id="progress" role="status" aria-live="polite" aria-atomic="true">正在加载…</p><p id="progress-detail" class="meta"></p></div></div><p id="error" role="alert"></p>
-<div id="account-columns" class="account-columns" aria-hidden="true"><span>账号</span><span>最近一次</span><span>正确率 · 最近 20 次</span><span>操作</span></div><div id="accounts" class="accounts"></div><p id="history-count" class="meta"></p>
-</section></div></main>
-<dialog id="record-preview" aria-labelledby="record-title"><div class="section-head"><h2 id="record-title">测试记录</h2><button id="close-record" class="secondary" autofocus>关闭</button></div><div id="record-content"></div></dialog>
-<dialog id="preview" aria-labelledby="preview-title" aria-describedby="preview-meta"><div class="section-head"><h2 id="preview-title">鹈鹕画面</h2><button id="close-preview" class="secondary" autofocus>关闭</button></div><p id="preview-meta" class="meta"></p><p class="muted">支持 SVG / CSS 动画，依赖 HTML 脚本的动画无法播放</p><p id="preview-error" class="error-text" role="alert"></p><img id="drawing" alt="模型生成的鹈鹕绘图"></dialog><script defer src="vendor/temml.min.js"></script><script defer src="app.js"></script></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Codex 能力测试</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand">
+      <svg class="logo" aria-hidden="true" viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="currentColor"/><path d="m8 12 6 6-6 6m10 0h10m-5-14v8m-4-4h8" stroke="white" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <h1>Codex 能力测试</h1><span class="bank">指纹库 · 90 个候选</span><span class="version">v0.2.0</span>
+    </div>
+    <nav aria-label="查看方式">
+      <button id="show-accounts" aria-pressed="true"><span data-icon="users"></span>账号检测</button>
+      <button id="show-history" aria-pressed="false"><span data-icon="history"></span>检测历史</button>
+    </nav>
+    <button id="refresh" class="secondary"><span data-icon="refresh"></span>刷新</button>
+  </header>
+  <div id="overview" aria-label="当前测试类型的账号概览">
+    <button data-filter="all" aria-pressed="true"><span data-icon="users"></span><span>全部账号</span><b>—</b><small></small></button>
+    <button data-filter="done" title="当前类型最近一轮已完成，且未发现需要复查的记录"><span data-icon="check"></span><span>正常完成</span><b>—</b><small></small></button>
+    <button data-filter="review" title="含答错、失败、未完成、信号命中、样本不足或绘图异常的最近一轮"><span data-icon="alert"></span><span>需复查</span><b>—</b><small></small></button>
+    <button data-filter="untested"><span data-icon="clock"></span><span>未测试</span><b>—</b><small></small></button>
+  </div>
+
+  <section class="panel setup" aria-label="配置测试">
+    <form id="config">
+      <label>测试类型<select id="kind">
+        <option value="candy">糖果题</option><option value="fingerprint">模型指纹</option>
+        <option value="audio">音频输入</option><option value="top_p">top_p 采样</option>
+        <option value="pelican">画鹈鹕</option><option value="donald">唐老鸭线稿</option>
+      </select></label>
+      <label>Client Key<select id="key" required><option value="">请选择</option></select></label>
+      <label>请求模型<select id="model" required><option value="">先选择 Client Key</option></select></label>
+      <label id="effort-label">推理强度<select id="effort"><option value="none">默认</option><option value="minimal">minimal</option><option value="low" selected>low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
+      <label id="runs-label">每账号次数<input id="runs" type="number" min="1" max="10" value="1" required></label>
+      <label id="variant-label" hidden>绘图版本<select id="variant"><option value="original">原版</option><option value="all-in-one">多合一</option></select></label>
+      <label>并行账号数<input id="parallel" type="number" min="1" max="16" value="4" required></label>
+      <button id="start" type="submit" disabled><span data-icon="play"></span>开始测试</button>
+      <button id="pause" type="button" hidden disabled>本题完成后暂停</button>
+    </form>
+    <div class="hints"><span data-icon="info"></span><p id="hint"></p><p class="cost">按所选 Key 和账号计费</p></div>
+  </section>
+
+  <div id="progress-panel" class="progress-panel">
+    <span id="progress-spinner" class="spinner" aria-hidden="true" hidden></span>
+    <p id="progress" role="status" aria-live="polite" aria-atomic="true">正在加载…</p>
+    <p id="progress-detail" class="meta"></p>
+  </div>
+  <p id="error" role="alert"></p>
+  <section class="panel account-panel" aria-label="账号与测试结果">
+    <div class="filters">
+      <label class="search"><span data-icon="search"></span><input id="account-search" type="search" aria-label="查找账号" placeholder="搜索名称、邮箱或账号 ID"></label>
+      <select id="plan-filter" aria-label="按订阅筛选"><option value="">全部订阅</option></select>
+      <select id="group-filter" aria-label="按 CPS 分组 ID 筛选"><option value="">全部分组</option></select>
+      <select id="state-filter" aria-label="按账号状态筛选"><option value="">全部状态</option><option value="enabled">可测试</option><option value="denied">Key 无权限</option><option value="disabled">已停用</option><option value="removed">已移除</option></select>
+      <select id="account-filter" aria-label="按最近结果筛选"><option value="all">全部结果</option><option value="done">已完成</option><option value="review">需复查</option><option value="wrong">最近答错</option><option value="failed">请求失败</option><option value="hit">命中信号</option><option value="pending">待继续或未确认</option><option value="untested">未测试</option></select>
+      <select id="account-sort" aria-label="排序方式"><option value="default">默认顺序</option><option value="name">按账号名称</option><option value="recent">最近测试优先</option><option value="rate">正确率升序</option></select>
+      <button id="reset" class="quiet" type="button"><span data-icon="reset"></span>重置</button>
+    </div>
+    <div class="selection-bar">
+      <label class="check"><input type="checkbox" id="all"> 全选匹配账号</label>
+      <span id="selected-count" aria-live="polite"></span><button id="clear" class="quiet" hidden>清空选择</button>
+      <span id="count" class="muted"></span>
+      <label class="scope">历史范围<select id="history-scope"><option value="current">当前类型</option><option value="all">全部测试</option></select></label>
+    </div>
+    <div id="account-columns" class="account-columns" aria-hidden="true">
+      <span>账号</span><span>订阅 / 分组 ID</span><span>最近一次</span><span id="stats-column" title="正确率按当前模型与强度计算，标记展示跨模型最近 20 次，虚线为其他配置">正确率 · 最近 20 次</span><span>操作</span>
+    </div>
+    <div id="accounts" class="accounts"></div>
+    <div id="history-list" hidden></div>
+    <div id="pagination" hidden>
+      <button class="secondary" id="prev">上一页</button><span id="page-number"></span><button class="secondary" id="next">下一页</button>
+    </div>
+  </section>
+  <footer><span id="history-count"></span><span>结果仅供比较，无法证明模型身份。</span></footer>
+</main>
+<dialog id="record-preview" aria-labelledby="record-title">
+  <div class="section-head"><h2 id="record-title">测试记录</h2><button id="close-record" class="secondary" autofocus>关闭</button></div>
+  <div id="record-content"></div>
+</dialog>
+<dialog id="preview" aria-labelledby="preview-title" aria-describedby="preview-meta">
+  <div class="section-head"><h2 id="preview-title">绘图</h2><button id="close-preview" class="secondary" autofocus>关闭</button></div>
+  <p id="preview-meta" class="meta"></p><p id="preview-hint" class="muted"></p>
+  <div id="export" hidden>
+    <div class="actions"><button id="save-html" type="button">保存 HTML</button><button id="copy-html" type="button" class="secondary">复制 HTML</button></div>
+    <p id="export-status" class="meta" role="status"></p>
+    <textarea id="export-text" aria-label="可复制的 HTML 或下载地址" readonly hidden></textarea>
+  </div>
+  <p id="preview-error" class="error-text" role="alert"></p><img id="drawing" alt="模型绘图">
+</dialog>
+<script defer src="vendor/temml.min.js"></script><script defer src="app.js"></script>
+</body>
+</html>

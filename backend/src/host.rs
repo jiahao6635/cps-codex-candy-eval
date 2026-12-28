@@ -3,6 +3,7 @@
 use crate::fault;
 use gateway_plugin_sdk::{
     PluginFault,
+    call::data::{AccessQuery, AccountFactsQuery},
     call::{host::*, model::WirePayload},
     client::HostClient,
 };
@@ -60,6 +61,75 @@ pub async fn list(host: &HostClient, accounts: bool) -> Result<Vec<Value>, Plugi
         }
     }
 }
+// The runtime projection has subscriptions, while the facts projection has groups.
+// Each has its own cursor. Never infer key authorization from group membership.
+pub async fn accounts_with_groups(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
+    let mut accounts = list(host, true).await?;
+    let mut groups = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor = None;
+    loop {
+        let page = host
+            .account_facts(AccountFactsQuery {
+                provider_id: Some("openai".into()),
+                limit: 200,
+                cursor,
+            })
+            .await?;
+        for a in page.accounts {
+            groups.insert(a.account_id, a.group_ids);
+        }
+        let Some(next) = page.next_cursor else { break };
+        if !seen.insert(next.clone()) || seen.len() > 100 {
+            return Err(fault("账号分组分页异常"));
+        }
+        cursor = Some(next);
+    }
+    for a in &mut accounts {
+        let ids = a["id"].as_str().and_then(|id| groups.remove(id));
+        a["group_ids"] = json!(ids);
+    }
+    Ok(accounts)
+}
+pub async fn allowed_accounts(
+    host: &HostClient,
+    key: &str,
+    ids: Vec<String>,
+) -> Result<Vec<String>, PluginFault> {
+    let mut allowed = vec![];
+    for page in ids.chunks(200) {
+        let facts = host
+            .check_access(AccessQuery {
+                client_key_id: key.into(),
+                account_ids: page.to_vec(),
+                // Public names may be aliases. The model executor checks the actual upstream.
+                upstream_model: None,
+            })
+            .await?;
+        if facts.client_key_id != key || !facts.accounts.iter().map(|a| &a.account_id).eq(page) {
+            return Err(fault("宿主返回的账号授权范围不一致"));
+        }
+        allowed.extend(
+            facts
+                .accounts
+                .into_iter()
+                .filter(|a| a.allowed)
+                .map(|a| a.account_id),
+        );
+    }
+    Ok(allowed)
+}
+pub async fn catalog(host: &HostClient, key: &str) -> Result<Value, PluginFault> {
+    let mut catalog = models(host, key).await?;
+    let ids = list(host, true)
+        .await?
+        .into_iter()
+        .filter(|a| a["enabled"] == true)
+        .filter_map(|a| a["id"].as_str().map(str::to_owned))
+        .collect();
+    catalog["allowed_accounts"] = json!(allowed_accounts(host, key, ids).await?);
+    Ok(catalog)
+}
 pub async fn models(host: &HostClient, key: &str) -> Result<Value, PluginFault> {
     meta(
         host,
@@ -93,7 +163,7 @@ pub async fn write(
     slot: usize,
     value: &Value,
     version: Option<u64>,
-) -> Result<(), PluginFault> {
+) -> Result<u64, PluginFault> {
     write_key(host, &slot.to_string(), value, version).await
 }
 pub async fn write_key(
@@ -101,8 +171,8 @@ pub async fn write_key(
     key: &str,
     value: &Value,
     version: Option<u64>,
-) -> Result<(), PluginFault> {
-    meta(
+) -> Result<u64, PluginFault> {
+    let reply = meta(
         host,
         "host.state.put",
         json!({"namespace":"history","key":key,"value":value,"expected_version":version}),
@@ -118,7 +188,9 @@ pub async fn write_key(
             e
         }
     })?;
-    Ok(())
+    reply["version"]
+        .as_u64()
+        .ok_or_else(|| fault("宿主未返回写入版本，请刷新记录"))
 }
 
 #[derive(Default)]
@@ -126,12 +198,21 @@ pub struct Output {
     pub text: String,
     pub usage: Value,
     pub response_id: Value,
+    pub sampling: Option<(f64, &'static str)>,
 }
 fn consume(data: Value, out: &mut Output, complete: &mut bool) -> Result<(), PluginFault> {
     match data["type"].as_str().unwrap_or("") {
+        "response.created" if !*complete => {
+            out.sampling = data["response"]["top_p"]
+                .as_f64()
+                .map(|v| (v, "response.created"));
+        }
         "response.completed" => {
-            if data["response"]["status"] != "completed" {
+            if data["response"]["status"] != "completed" || !data["response"]["error"].is_null() {
                 return Err(fault("模型响应未正常完成"));
+            }
+            if let Some(value) = data["response"]["top_p"].as_f64() {
+                out.sampling = Some((value, "response.completed"));
             }
             out.text = data["response"]["output"]
                 .as_array()
@@ -148,7 +229,13 @@ fn consume(data: Value, out: &mut Output, complete: &mut bool) -> Result<(), Plu
             *complete = true;
         }
         "response.failed" | "response.incomplete" | "error" => {
-            return Err(fault("上游模型返回失败或不完整响应；请查看 CPS 请求日志"));
+            let mut error = fault("上游模型返回失败或不完整响应；请查看 CPS 请求日志");
+            if data["type"] != "response.incomplete"
+                && let Some(code) = crate::probe::audio_event(&data)
+            {
+                error.details = Some(json!({"code":code}));
+            }
+            return Err(error);
         }
         _ => {}
     };
@@ -178,6 +265,15 @@ fn parse_sse(
     }
     Ok(())
 }
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+// RPC v7 caps a single callback at the host's buffered body limit.
+// RPC v9 may deliver the whole encoded event batch in one read.
+const STREAM_READ_BYTES: usize = if cfg!(feature = "rpc-v7") {
+    256 * 1024
+} else {
+    MAX_RESPONSE_BYTES
+};
+
 pub async fn execute(
     host: &HostClient,
     run: &Value,
@@ -207,7 +303,7 @@ pub async fn execute(
             let reply = host
                 .call(
                     "host.model.stream_read",
-                    json!({"stream":stream.stream,"maximum_bytes":262144}),
+                    json!({"stream":stream.stream,"maximum_bytes":STREAM_READ_BYTES}),
                     vec![],
                 )
                 .await
@@ -224,7 +320,7 @@ pub async fn execute(
                 return Err(fault("模型事件数量不一致"));
             }
             total += reply.payload.len();
-            if total > 4 * 1024 * 1024 {
+            if total > MAX_RESPONSE_BYTES {
                 return Err(fault("模型响应超过 4 MiB"));
             }
             for event in batch.events {
@@ -254,7 +350,7 @@ pub async fn execute(
                 }
             }
             if state.end {
-                if !complete || out.text.trim().is_empty() {
+                if !complete || (run["kind"] != "top_p" && out.text.trim().is_empty()) {
                     return Err(fault("模型未返回完整文本；不计作答错"));
                 }
                 return Ok(out);
@@ -300,5 +396,50 @@ mod tests {
         assert!(done);
         assert_eq!(o.text, "21");
         assert!(consume(json!({"type":"response.incomplete"}), &mut o, &mut done).is_err());
+    }
+
+    #[test]
+    fn sampling_prefers_completed_event_and_ignores_non_numeric_fields() {
+        for (last, expected) in [
+            (json!(1), (1.0, "response.completed")),
+            (json!("1"), (0.98, "response.created")),
+            (Value::Null, (0.98, "response.created")),
+        ] {
+            let mut out = Output::default();
+            let mut complete = false;
+            consume(
+                json!({"type":"response.created","response":{"top_p":0.98}}),
+                &mut out,
+                &mut complete,
+            )
+            .unwrap();
+            assert!(!complete);
+            consume(
+                json!({"type":"response.completed","response":{"status":"completed","top_p":last}}),
+                &mut out,
+                &mut complete,
+            )
+            .unwrap();
+            assert!(complete);
+            assert_eq!(out.sampling, Some(expected));
+        }
+    }
+
+    #[test]
+    fn audio_stream_errors_are_filtered() {
+        let mut buffer = String::from(
+            r#"data: {"type":"response.failed","response":{"error":{"message":"Audio input is not "#,
+        );
+        let mut out = Output::default();
+        let mut complete = false;
+        parse_sse(&mut buffer, &mut out, &mut complete).unwrap();
+        buffer.push_str("supported by this model.\"}}}\n\n");
+        let fault = parse_sse(&mut buffer, &mut out, &mut complete).unwrap_err();
+        assert_eq!(
+            fault.details,
+            Some(json!({"code":"audio_input_not_supported"}))
+        );
+        assert!(!complete);
+        assert!(!fault.message.contains("Audio input"));
     }
 }

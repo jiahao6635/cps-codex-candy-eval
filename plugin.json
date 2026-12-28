@@ -3,11 +3,11 @@
   "name": "codex-candy-eval",
   "publisher": "local",
   "displayName": "Codex 能力测试",
-  "version": "0.1.8",
-  "description": "糖果题、模型行为指纹和鹈鹕绘图；指定 CPS 账号测试并保存历史",
+  "version": "0.2.0",
+  "description": "糖果题、模型指纹、音频与 top_p 检测、鹈鹕绘图和唐老鸭 10 笔黑白线稿，支持按账号比较和保存历史",
   "license": "MIT",
   "engines": {
-    "codex-proxy-rs": ">=3.33.0"
+    "codex-proxy-rs": ">=3.70.0"
   },
   "main": "bin/plugin",
   "runtime": "trustedProcess",

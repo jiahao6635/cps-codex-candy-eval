@@ -35,6 +35,7 @@ await page.addInitScript(()=>{
   {id:'account-disabled',name:'美国备用',email:'disabled@example.invalid',plan:'pro',enabled:false},
   {id:'account-pending',name:'待继续账号',email:'pending@example.invalid',plan:'plus',enabled:true}
  ]
+ for(const [i,a] of accounts.entries())a.group_ids=i===0?['us-east','lab']:i===1?['us-west']:i===2?[]:['lab']
  const time=Date.UTC(2026,9,21,6,0,0)
  const make=(id,account_id,kind,extra={})=>({id,slot:Number(id.slice(1)),created_at:time-Number(id.slice(1))*60_000,account_id,account_name:'openai OAuth',kind,model:'test-model',effort:'low',variant:'original',status:'completed',jobs:[{}],attempts:[{status:'completed',correct:true,answer:'最少取出21颗（演示回答）',duration_ms:100,usage:{input_tokens:14000,output_tokens:20},request_id:'fixture-'+id}],report:{correct:1,valid:1,total:1},...extra})
  const initial=[make('r0','account-us-east','candy',{attempts:[{status:'completed',correct:true,answer:'**答案：21**，公式 \\(\\frac{1}{2}\\) <img src=x onerror=alert(1)>',duration_ms:100,usage:{input_tokens:14000,output_tokens:20}}]}),make('r1','account-us-west','candy',{attempts:[{status:'completed',correct:false,answer:'错误答案',duration_ms:100}],report:{correct:0,valid:1,total:1}}),make('r2','account-us-east','pelican',{report:{html:svg}}),make('r3','account-us-west','pelican',{report:{html:'<html><head><style>svg{background:#eff8ee}</style></head><body>'+svg+'</body></html>'}}),make('r4','account-disabled','candy'),make('r5','account-removed','candy',{account_name:'美国旧账号',account_email:'removed@example.invalid'}),make('r6','account-us-east','candy'),make('r7','account-us-east','pelican',{report:{html:'<svg><broken></svg>'}})]
@@ -46,9 +47,10 @@ await page.addInitScript(()=>{
   let runs=JSON.parse(localStorage.getItem('runs')),out,status=200
   if(path==='bootstrap'){
    if(window.fixture.failBootstrap)throw Error('模拟账号加载失败')
-   out={accounts,keys:[{id:'k',name:'演示 Key'}]}
+   out={accounts,keys:[{id:'k',name:'演示 Key'},{id:'single',name:'单账号 Key'}].filter(k=>!fixture.revokeKey || k.id!=='k')}
   }
-  if(path==='models')out={models:['test-model']}
+  if(path==='models')out={models:['test-model','gpt-6.3-astra'],allowed_accounts:accounts.filter(a=>a.enabled && (data.key_id==='k' || a.id==='account-us-east')).map(a=>a.id)}
+  if(path==='download')out={ready:true,filename:'donald-'+data.id+'.html'}
   if(path==='history')out={runs:location.pathname==='/before'?runs:runs.map(r=>{
    const summary=structuredClone(r);delete summary.jobs;summary.attempts.forEach(a=>{if(a.answer)a.preview=Array.from(a.answer).slice(0,160).join('');delete a.answer});summary.has_drawing=!!summary.report?.html;if(summary.report)delete summary.report.html;return summary
   }),limit:1200,next:null}
@@ -64,7 +66,16 @@ await page.addInitScript(()=>{
   }
   if(path==='steps'){
    const results=await Promise.all(data.runs.map(async identity=>{
-    try{const response=await window.codexProxyPlugin.request({path:'api/step',body:JSON.stringify(identity)});const body=JSON.parse(new TextDecoder().decode(response.body));return {id:identity.id,status:body.run.status}}catch(e){return {id:identity.id,error:e.message}}
+    try{
+      const response=await window.codexProxyPlugin.request({path:'api/step',body:JSON.stringify(identity)})
+      const {run}=JSON.parse(new TextDecoder().decode(response.body))
+      const summary=structuredClone(run)
+      delete summary.jobs
+      summary.has_drawing=!!summary.report?.html
+      if(summary.report)delete summary.report.html
+      for(const attempt of summary.attempts){attempt.preview=attempt.answer?.slice(0,160);delete attempt.answer}
+      return {id:identity.id,status:run.status,summary}
+    }catch(e){return {id:identity.id,error:e.message}}
    }))
    out={results};runs=JSON.parse(localStorage.getItem('runs'))
   }
@@ -78,7 +89,16 @@ await page.addInitScript(()=>{
    runs=JSON.parse(localStorage.getItem('runs'))
    const run=runs.find(r=>r.id===data.id);run.attempts.push({status:'completed',answer:'答案是 21',correct:true,duration_ms:100,usage:{input_tokens:14000,output_tokens:20},request_id:'fixture-request'})
    run.status=run.attempts.length===run.jobs.length?'completed':'ready'
-   if(run.status==='completed')run.report=run.kind==='candy'?{correct:run.attempts.length,valid:run.attempts.length,total:run.attempts.length}:run.kind==='fingerprint'?{attribution:{prediction_name:'参考模型',probability:.7}}:{html:svg}
+   if(run.status==='completed')run.report=run.kind==='candy'?{correct:run.attempts.length,valid:run.attempts.length,total:run.attempts.length}:run.kind==='fingerprint'?{attribution:{prediction_name:'参考模型',probability:.7,used_outputs:3,results:[{display_name:'参考模型',family_name:'A',probability:.7},{display_name:'候选 2',family_name:'A',probability:.1},{display_name:'候选 3',family_name:'B',probability:.2}]}}:{html:svg}
+   if(run.kind==='audio' || run.kind==='top_p'){
+    run.report=run.kind==='audio'?{signal:'clear',observation:'AUDIO · 已识别音频'}:{signal:'hit',observation:'top_p = 0.98',top_p:.98,source:'response.completed'}
+    run.attempts=[{status:'completed',answer:run.kind==='audio'?'AUDIO':'ok',duration_ms:70}]
+   }
+   if(run.kind==='donald'){
+    const html='<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" stroke="black"><path d="M1 1L2 2"/></svg></body></html>'
+    run.report={html,strokes:1,over_limit:false}
+    run.attempts=[{status:'completed',answer:html,duration_ms:100}]
+   }
    out={run}
   }
   if(path==='stop'){const run=runs.find(r=>r.id===data.id);run.status='stopped';out={run}}
@@ -99,6 +119,25 @@ try{
   await page.screenshot({path:shots+'/before-pelican.png',fullPage:true})
  }
  await page.goto(`http://127.0.0.1:${server.address().port}`);await ready()
+ await page.screenshot({path:shots+'/overview-020.png',fullPage:true})
+ assert.deepEqual(await page.locator('#overview b').allTextContents(),['6','3','1','2'])
+ await page.locator('[data-filter=review]').click()
+ assert.equal(await account('account-us-west').count(),1)
+ assert.equal(await page.locator('article.account').count(),1)
+ await page.locator('[data-filter=all]').click()
+ await page.locator('#group-filter').selectOption('id:lab')
+ await page.locator('#plan-filter').selectOption('plus')
+ assert.equal(await page.locator('article.account').count(),1)
+ assert.equal(await account('account-pending').count(),1)
+ await page.locator('#reset').click()
+ await account('account-us-west').locator('.select-account').check()
+ await page.locator('#key').selectOption('single')
+ await page.locator('#state-filter').selectOption('denied')
+ assert.equal(await account('account-us-east').count(),0)
+ assert.equal(await account('account-us-west').locator('.test-account').isDisabled(),true)
+ assert.equal(await page.locator('#start').isDisabled(),true)
+ await page.locator('#key').selectOption('k')
+ await page.locator('#reset').click()
  assert.equal(await account('account-us-east').locator('strong').textContent(),'us-east@example.invalid')
  assert.equal(await account('account-us-west').locator('strong').textContent(),'us-west@example.invalid')
  assert.match(await account('account-no-email').textContent(),/ID: account-no-email/)
@@ -209,6 +248,11 @@ try{
  await account('account-us-east').getByRole('button',{name:'继续测试'}).click();await done()
  await page.locator('#kind').selectOption('fingerprint');await account('account-us-west').locator('.test-account').click();await done()
  assert.match(await account('account-us-west').locator('.recent').textContent(),/70.0%/)
+ await account('account-us-west').getByRole('button',{name:'报告',exact:true}).click()
+ await page.locator('.ranking').first().waitFor()
+ assert.match(await page.locator('.ranking').last().textContent(),/80.0%/)
+ await page.screenshot({path:shots+'/fingerprint-020.png'})
+ await page.keyboard.press('Escape')
  await page.locator('#kind').selectOption('pelican')
  await page.waitForFunction(()=>Array.from(document.querySelectorAll('.account-row .thumbnail img')).filter(i=>i.complete && i.naturalWidth>0).length===2)
  await page.screenshot({path:shots+'/pelican-thumbnails.png',fullPage:true})
@@ -280,7 +324,8 @@ try{
  await page.getByText('执行已中止，请刷新历史核对请求状态',{exact:true}).waitFor()
  assert.equal(await page.locator('#progress-spinner').isHidden(),true)
  assert.equal(await page.locator('.account.is-running').count(),0)
- assert.equal(await page.locator('#start').isEnabled(),true)
+ assert.equal(await page.locator('#start').isDisabled(),true,'No account is selected')
+ assert.equal(await account('account-us-east').locator('.test-account').isEnabled(),true)
  await page.evaluate(()=>{
   const saved=JSON.parse(localStorage.getItem('runs'));saved[0].status='running';localStorage.setItem('runs',JSON.stringify(saved))
  })
@@ -341,6 +386,115 @@ try{
  await page.getByText('执行已中止，请刷新历史核对请求状态',{exact:true}).waitFor()
  assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start').length),3)
  assert.equal(await page.locator('#start').isEnabled(),true)
+ // Check the drawing task and file export through text and events only.
+ await page.reload();await ready()
+ await page.locator('#runs').fill('4')
+ await page.locator('#kind').selectOption('pelican')
+ await page.locator('#variant').selectOption('all-in-one')
+ await page.locator('#kind').selectOption('donald')
+ assert.equal(await page.locator('#variant-label').isHidden(),true)
+ assert.equal(await page.locator('#runs-label').isHidden(),true)
+ assert.match(await page.locator('#hint').textContent(),/10 笔.*禁用工具/)
+ const east=account('account-us-east')
+ await east.locator('.test-account').click();await done()
+ assert.match(await east.locator('.recent').textContent(),/1 \/ 10 笔/)
+ const query=await page.evaluate(()=>fixture.calls.find(c=>c.path==='start').data)
+ assert.deepEqual([query.kind,query.variant,query.runs],['donald','original',1])
+ const saved=await page.evaluate(()=>JSON.parse(localStorage.getItem('runs'))[0])
+ await page.reload();await ready()
+ await page.locator('#kind').selectOption('donald')
+ await east.locator('.account-row > .thumbnail').click()
+ assert.match(await page.locator('#preview-title').textContent(),/唐老鸭/)
+ assert.equal(await page.locator('#save-html').isVisible(),true)
+ await page.evaluate(()=>{
+  codexProxyPlugin.callbackTicket=async params=>{
+   fixture.ticket=params
+   return {state:'fixture-download-state',callbackUrl:'https://host.invalid/donald.html?state=fixture-download-state'}
+  }
+  codexProxyPlugin.openExternal=async url=>{fixture.opened=url}
+ })
+ await page.locator('#save-html').click()
+ await page.waitForFunction(()=>!!fixture.opened)
+ assert.deepEqual(await page.evaluate(()=>fixture.ticket),{path:'donald.html',ttlSeconds:120})
+ assert.deepEqual(await page.evaluate(()=>fixture.calls.find(c=>c.path==='download').data),{id:saved.id,slot:saved.slot,state:'fixture-download-state'})
+ assert.equal(await page.evaluate(()=>fixture.opened),'https://host.invalid/donald.html?state=fixture-download-state')
+ await page.evaluate(()=>{delete codexProxyPlugin.callbackTicket})
+ await page.locator('#save-html').click()
+ assert.equal(await page.locator('#export-text').inputValue(),saved.report.html)
+ await page.locator('#close-preview').click()
+ await page.locator('#kind').selectOption('pelican')
+ await east.locator('.account-row > .thumbnail').click()
+ assert.equal(await page.locator('#export').isHidden(),true)
+ assert.match(await page.locator('#preview-title').textContent(),/鹈鹕/)
+ assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='step').length),0)
+ await page.locator('#close-preview').click()
+ // Exercise new probes, selection scope, bounded batches and paginated global history.
+ await page.setViewportSize({width:1140,height:900});await page.emulateMedia({colorScheme:'light'})
+ await page.reload();await ready()
+ await page.locator('#kind').selectOption('audio')
+ await east.locator('.test-account').click();await done()
+ assert.match(await east.locator('.recent').textContent(),/未命中.*AUDIO/)
+ await page.locator('#kind').selectOption('top_p')
+ await east.locator('.test-account').click();await done()
+ assert.match(await east.locator('.recent').textContent(),/命中信号.*0.98/)
+ assert.deepEqual(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start').map(c=>[c.data.kind,c.data.runs,c.data.effort])),[['audio',1,'none'],['top_p',1,'low']])
+ await page.locator('#show-history').click()
+ await page.locator('#history-scope').selectOption('top_p')
+ assert.equal(await page.locator('#account-filter [value=hit]').evaluate(el=>el.hidden),false)
+ await page.locator('#account-filter').selectOption('hit')
+ assert.equal(await page.locator('.history-row').count(),1)
+ await page.locator('.history-row').first().getByRole('button',{name:'报告'}).click()
+ await page.getByText(/0.98.*response.completed/).waitFor()
+ await page.keyboard.press('Escape')
+ await page.locator('#show-accounts').click()
+ await page.locator('#kind').selectOption('candy')
+ await page.locator('#all').check()
+ await page.locator('#parallel').fill('2')
+ await page.locator('#account-search').fill('us-east')
+ assert.match(await page.locator('#selected-count').textContent(),/已选 1 个.*隐藏/)
+ await page.locator('#start').click();await done()
+ assert.deepEqual(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='start' && c.data.kind==='candy').map(c=>c.data.account_id)),['account-us-east'])
+ await page.locator('#account-search').fill('')
+ await page.locator('#start').click();await done()
+ assert.equal(await page.evaluate(()=>fixture.maxActiveSteps),2)
+ assert.deepEqual(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='steps').slice(-2).map(c=>c.data.runs.length)),[2,2])
+ await page.locator('#show-history').click()
+ await page.locator('#pagination').waitFor()
+ assert.equal(await page.locator('.history-row').count(),25)
+ await page.locator('#next').click()
+ assert.match(await page.locator('#page-number').textContent(),/2 \//)
+ await page.locator('#prev').click()
+ await page.screenshot({path:shots+'/history-020.png'})
+ await page.locator('#show-accounts').click()
+ await page.locator('#clear').click()
+ await page.evaluate(()=>{document.documentElement.dataset.theme='dark'})
+ for(const [width,height] of [[1141,850],[900,420],[768,1024],[375,812],[320,700]]){
+   await page.setViewportSize({width,height})
+   assert.deepEqual(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,String(width))
+   assert.ok(await page.locator('main').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'Inner frame overflow '+width)
+   if(width===375)await page.screenshot({path:shots+'/mobile-020.png'})
+ }
+ await page.reload();await ready()
+ await east.locator('.select-account').check()
+ await page.evaluate(()=>{fixture.revokeKey=true})
+ await page.locator('#refresh').click();await ready()
+ assert.equal(await page.locator('#key').inputValue(),'')
+ assert.equal(await page.locator('.select-account:checked').count(),0)
+ assert.equal(await page.locator('#start').isDisabled(),true)
+ await page.locator('#key').selectOption('single')
+ await page.locator('#show-history').click()
+ await page.locator('#account-filter').selectOption('pending')
+ await page.locator('.history-row .run summary').filter({hasText:'待继续'}).first().click()
+ await page.locator('.resume').first().waitFor()
+ assert.equal(await page.locator('.resume').first().isDisabled(),true)
+ assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.path==='step').length),0)
+ await page.evaluate(async()=>{
+   const pending=runs.find(r=>r.status==='ready')
+   const before=fixture.calls.filter(c=>c.path==='run' && c.data.id===pending.id).length
+   await fullRun(pending)
+   await fullRun(pending)
+   if(fixture.calls.filter(c=>c.path==='run' && c.data.id===pending.id).length!==before+2)throw Error('A pending report was cached')
+ })
  const maxBridge=await page.evaluate(async()=>{
   let active=0,max=0
   window.codexProxyPlugin.request=async()=>{active++;max=Math.max(active,max);await new Promise(resolve=>setTimeout(resolve,10));active--;return {status:200,contentType:'application/json',body:new TextEncoder().encode('{}').buffer}}
@@ -349,5 +503,5 @@ try{
  })
  assert.equal(maxBridge,7,'The plugin must leave room under CPS bridge concurrency limit')
  assert.deepEqual(errors,[])
- console.log('Browser QA passed: duplicate names, missing emails, search/selection, legacy/disabled/removed account histories, lazy retry, candy batch, pause/resume, fingerprint, SVG thumbnails/modal, strict CSP, keyboard, mobile, dark theme, running spinners, elapsed time, pause/error cleanup, restored running safety, reduced motion')
+ console.log('Browser QA passed: six test types, key scope, group and plan filters, visible selection, bounded batches, report and history pagination, legacy records, pause/resume, SVG isolation, keyboard, mobile, dark theme, request safety, reduced motion')
 }finally{await browser.close();server.close()}
