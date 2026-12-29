@@ -48,18 +48,39 @@ await page.addInitScript(()=>{
   for(const attempt of summary.attempts){if(attempt.answer)attempt.preview=Array.from(attempt.answer).slice(0,160).join('');delete attempt.answer}
   return summary
  }
- window.fixture={calls:[],failRun:false,failBootstrap:false,holdStart:false,holdStep:false,failStep:false,holdAllSteps:false,releaseSteps:[],activeSteps:0,maxActiveSteps:0}
+ window.fixture={calls:[],failRun:false,failAccounts:false,holdStart:false,holdStep:false,failStep:false,holdAllSteps:false,releaseSteps:[],activeSteps:0,maxActiveSteps:0}
+ if(location.hash==='#slow')Object.assign(fixture,{holdAccounts:true,holdModels:true,holdHistory:true})
  window.codexProxyPlugin={version:2,request:async q=>{
   const data=q.body?JSON.parse(q.body):null,path=q.path.slice(4)
   window.fixture.calls.push({path,data})
   let runs=JSON.parse(localStorage.getItem('runs')),out,status=200
-  if(path==='bootstrap'){
-   if(window.fixture.failBootstrap)throw Error('模拟账号加载失败')
-   out={accounts,keys:[{id:'k',name:'演示 Key'},{id:'single',name:'单账号 Key'}].filter(k=>!fixture.revokeKey || k.id!=='k')}
+  if(path==='bootstrap' && location.pathname==='/before')out={accounts,keys:[{id:'k',name:'演示 Key'}]}
+  if(path==='accounts'){
+   if(fixture.holdAccounts)await new Promise(resolve=>{fixture.releaseAccounts=resolve})
+   if(fixture.failAccounts)throw Error('模拟账号加载失败')
+   out={accounts}
   }
-  if(path==='models')out={models:['test-model','gpt-6.3-astra'],allowed_accounts:accounts.filter(a=>a.enabled && (data.key_id==='k' || a.id==='account-us-east')).map(a=>a.id)}
+  if(path==='keys'){
+   if(fixture.failKeys)throw Error('模拟 Key 加载失败')
+   out={keys:fixture.noKeys?[]:[{id:'k',name:'演示 Key'},{id:'single',name:'单账号 Key'}].filter(k=>!fixture.revokeKey || k.id!=='k')}
+  }
+  if(path==='models'){
+   if(fixture.holdModels && data.key_id==='k')await new Promise(resolve=>{fixture.releaseModels=resolve})
+   if(fixture.failModels)throw Error('模拟模型加载失败')
+   out={models:['test-model','gpt-6.3-astra'],allowed_accounts:accounts.filter(a=>a.enabled && (data.key_id==='k' || a.id==='account-us-east')).map(a=>a.id)}
+  }
   if(path==='download')out={ready:true,filename:'donald-'+data.id+'.html'}
-  if(path==='history')out={runs:location.pathname==='/before'?runs:runs.map(summarize),limit:1200,next:null}
+  if(path==='history'){
+   if(fixture.failHistory)throw Error('模拟历史失败')
+   if(fixture.holdHistory){
+    if(data.cursor===0)out={runs:runs.slice(0,4).map(summarize),next:24}
+    else{
+     if(data.cursor!==24)throw Error('历史游标错误')
+     await new Promise(resolve=>{fixture.releaseHistory=resolve})
+     out={runs:runs.slice(4).map(summarize),next:null}
+    }
+   } else out={runs:location.pathname==='/before'?runs:runs.map(summarize),limit:1200,next:null}
+  }
   if(path==='run'){
    if(window.fixture.failRun){window.fixture.failRun=false;throw Error('模拟原文加载失败')}
    out={run:runs.find(r=>r.id===data.id && r.slot===data.slot)}
@@ -123,7 +144,7 @@ await page.addInitScript(()=>{
    out={run}
   }
   if(path==='stop'){const run=runs.find(r=>r.id===data.id);run.status='stopped';out={run}}
-  localStorage.setItem('runs',JSON.stringify(runs))
+  if(['start','step','stop','draw','draw-status'].includes(path))localStorage.setItem('runs',JSON.stringify(runs))
   return {status,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify(out)).buffer}
  }}
 })
@@ -139,7 +160,56 @@ try{
   await page.locator('#kind').selectOption('pelican')
   await page.screenshot({path:shots+'/before-pelican.png',fullPage:true})
  }
- await page.goto(`http://127.0.0.1:${server.address().port}`);await ready()
+ // Keep account metadata, the first Key's model lookup and a history page blocked independently.
+ await page.goto(`http://127.0.0.1:${server.address().port}/#slow`)
+ await page.waitForFunction(()=>fixture.releaseAccounts && fixture.releaseModels)
+ assert.equal(await page.locator('#key').isEnabled(),true)
+ assert.equal(await page.locator('#key').inputValue(),'k')
+ assert.equal(await page.locator('#start').isDisabled(),true)
+ await page.locator('#key').selectOption('single')
+ await page.locator('#model').selectOption('gpt-6.3-astra')
+ await page.evaluate(()=>fixture.releaseAccounts())
+ await page.waitForFunction(()=>fixture.releaseHistory)
+ await page.evaluate(()=>fixture.releaseModels())
+ assert.equal(await page.locator('#model').inputValue(),'gpt-6.3-astra','Late models must not replace the new selection')
+ assert.equal(await account('account-us-west').locator('.test-account').isDisabled(),true,'Late grants must not enable the old Key scope')
+ assert.equal(await page.locator('[data-filter=untested]').isDisabled(),true)
+ assert.equal(await page.evaluate(()=>fixture.calls.some(c=>['bootstrap','start','steps','step'].includes(c.path))),false)
+ await account('account-us-east').locator('.test-account').click()
+ await done()
+ assert.equal(await page.evaluate(()=>fixture.calls.find(c=>c.path==='start').data.key_id),'single')
+ await page.evaluate(()=>fixture.releaseHistory())
+ await page.waitForFunction(()=>document.getElementById('history-status').textContent==='')
+ assert.match(await page.locator('#history-count').textContent(),/已保存 9 /,'Slow history must preserve the new summary')
+ assert.match(await account('account-us-east').locator('.compact-meta').textContent(),/gpt-6.3-astra/)
+ await page.evaluate(()=>Object.assign(fixture,{holdAccounts:false,holdModels:false,holdHistory:false,failHistory:true}))
+ await page.locator('#refresh').click()
+ await page.getByText(/模拟历史失败/).waitFor()
+ assert.equal(await page.locator('#key').isEnabled(),true)
+ assert.equal(await account('account-us-east').locator('.test-account').isEnabled(),true)
+ await page.evaluate(()=>Object.assign(fixture,{failKeys:true,failHistory:false}))
+ await page.locator('#refresh').click()
+ await page.getByText(/模拟 Key 加载失败/).waitFor()
+ assert.equal(await account('account-us-east').locator('.test-account').isDisabled(),true)
+ await page.evaluate(()=>{fixture.failKeys=false})
+ await page.locator('#refresh').click();await ready()
+ assert.equal(await page.locator('#key').inputValue(),'single')
+ assert.equal(await account('account-us-west').locator('.test-account').isDisabled(),true)
+ await page.evaluate(()=>{fixture.failModels=true})
+ await page.locator('#key').selectOption('k')
+ await page.getByText(/模拟模型加载失败/).waitFor()
+ assert.equal(await account('account-us-east').locator('.test-account').isDisabled(),true)
+ await page.evaluate(()=>{fixture.failModels=false})
+ await page.locator('#key').selectOption('single')
+ assert.equal(await account('account-us-east').locator('.test-account').isEnabled(),true)
+ await page.evaluate(()=>{fixture.noKeys=true;fixture.calls=[]})
+ await page.locator('#refresh').click()
+ await page.locator('#progress').filter({hasText:'没有已启用的 Client Key'}).waitFor()
+ assert.equal(await page.locator('#key').isDisabled(),true)
+ assert.equal(await account('account-us-east').locator('.test-account').isDisabled(),true)
+ assert.equal(await page.evaluate(()=>fixture.calls.some(c=>c.path==='models')),false)
+ await page.evaluate(()=>localStorage.removeItem('runs'))
+ await page.goto(`http://127.0.0.1:${server.address().port}`);await page.reload();await ready()
  await page.screenshot({path:shots+'/overview-020.png',fullPage:true})
  assert.deepEqual(await page.locator('#overview b').allTextContents(),['6','3','1','2'])
  await page.locator('[data-filter=review]').click()
@@ -304,10 +374,11 @@ try{
  await page.locator('#account-search').fill('不存在的账号')
  await page.getByText('没有匹配的账号或历史记录',{exact:true}).waitFor()
  await page.locator('#account-search').fill('')
- await page.evaluate(()=>{fixture.failBootstrap=true});await page.locator('#refresh').click()
+ await page.evaluate(()=>{fixture.failAccounts=true});await page.locator('#refresh').click()
  await page.getByText('加载失败，请重试',{exact:true}).waitFor()
  assert.ok(await page.locator('article.account').count()>0)
- await page.evaluate(()=>{fixture.failBootstrap=false});await page.locator('#refresh').click();await ready()
+ assert.equal(await account('account-us-east').locator('.test-account').isDisabled(),true)
+ await page.evaluate(()=>{fixture.failAccounts=false});await page.locator('#refresh').click();await ready()
  await page.locator('#history-scope').selectOption('current')
  while(await page.locator('.account-history[open]').count())await page.locator('.account-history[open] > summary').first().click()
  await page.emulateMedia({colorScheme:'dark'})
@@ -637,5 +708,5 @@ try{
  await page.clock.runFor(10_000)
  assert.deepEqual(await drawCounts(),[1,1,0,0,0])
  assert.deepEqual(errors,[])
- console.log('Browser QA passed: six test types, key scope, group and plan filters, visible selection, bounded batches, report and history pagination, legacy records, pause/resume, 600s drawing and 630s polling deadlines, SVG isolation, keyboard, mobile, dark theme, request safety, reduced motion')
+ console.log('Browser QA passed: early Key selection, stale grants, background history, metadata failures, six test types, key scope, group and plan filters, visible selection, bounded batches, report and history pagination, legacy records, pause/resume, 600s drawing and 630s polling deadlines, SVG isolation, keyboard, mobile, dark theme, request safety, reduced motion')
 }finally{await browser.close();server.close()}

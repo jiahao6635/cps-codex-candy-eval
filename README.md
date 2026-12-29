@@ -1,14 +1,14 @@
-# CPS Codex 能力测试 v0.2.3
+# CPS Codex 能力测试 v0.2.4
 
 面向 Codex Proxy RS（CPS）的独立进程插件。用同一把 Client Key 在不同 OpenAI 账号上运行糖果题、模型指纹、音频输入、`top_p` 采样和两种绘图任务。无需 CPA、额外管理密码、Python 或在线指纹服务。
 
 ## 安装与升级
 
-v0.2.3 对应 [CPS 3.70.0 正式版](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.70.0)，使用清单 v2、RPC v9 和 management v2。SDK 和打包工具固定到 [e110812](https://github.com/zyycn/codex-proxy-rs/tree/e110812fe1b6726459ce709ec11e7cb4f59c9643)。清单要求宿主版本至少 3.70.0，后续版本仍须兼容 RPC v9。
+v0.2.4 对应 [CPS 3.70.0 正式版](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.70.0)，使用清单 v2、RPC v9 和 management v2。SDK 和打包工具固定到 [e110812](https://github.com/zyycn/codex-proxy-rs/tree/e110812fe1b6726459ce709ec11e7cb4f59c9643)。清单要求宿主版本至少 3.70.0，后续版本仍须兼容 RPC v9。
 
-CPS **3.70.0-rc.3** 使用 RPC v7。请选择专用兼容包 **v0.2.3-rc.3**（SDK 与打包工具固定到 [b55c84c](https://github.com/zyycn/codex-proxy-rs/tree/b55c84cc09514687134e5ab42fb395e0614f6346)）。两个构建共享六种测试、页面和历史格式。升级宿主到 3.70.0 正式版时，需要在原实例切换到 RPC v9 的 v0.2.3 包。
+CPS **3.70.0-rc.3** 使用 RPC v7。请选择专用兼容包 **v0.2.4-rc.3**（SDK 与打包工具固定到 [b55c84c](https://github.com/zyycn/codex-proxy-rs/tree/b55c84cc09514687134e5ab42fb395e0614f6346)）。两个构建共享六种测试、页面和历史格式。升级宿主到 3.70.0 正式版时，需要在原实例切换到 RPC v9 的 v0.2.4 包。
 
-1. 按 **CPS 版本和服务器架构** 选择 `dist/` 中的包。以正式版为例，Linux x86_64 使用 `local.codex-candy-eval-0.2.3-x86_64-unknown-linux-gnu.tar.gz`，Apple Silicon 使用 `local.codex-candy-eval-0.2.3-aarch64-apple-darwin.tar.gz`。在包所在目录用 `shasum -a 256 -c 对应文件名.sha256` 核对校验值。
+1. 按 **CPS 版本和服务器架构** 选择 `dist/` 中的包。以正式版为例，Linux x86_64 使用 `local.codex-candy-eval-0.2.4-x86_64-unknown-linux-gnu.tar.gz`，Apple Silicon 使用 `local.codex-candy-eval-0.2.4-aarch64-apple-darwin.tar.gz`。在包所在目录用 `shasum -a 256 -c 对应文件名.sha256` 核对校验值。
 2. 打开「插件管理」，上传安装包并确认来源。插件以 `trustedProcess` 运行。首次安装可以启用默认实例。升级时在原有 `local.codex-candy-eval` 实例切换至对应版本，保留 `history` 命名空间和 schema v1。旧 RPC v7 版本在 3.70.0 上提示不兼容时，也可直接上传新包并切换原实例。
 3. 在「账号检测」选择测试、Key 和模型，先用一行的「测试」核对结果。批量操作前查看已选账号数与预计请求数。测试计入所选 Key 的用量。
 
@@ -16,6 +16,8 @@ CPS **3.70.0-rc.3** 使用 RPC v7。请选择专用兼容包 **v0.2.3-rc.3**（S
 
 ## 账号与计费
 
+- 打开页面和刷新时，Client Key 与账号分开加载。只要启用的 Key 列表返回，就可以切换 Key。账号、模型和当前 Key 的授权范围确认后即可测试，历史记录在后台补齐。首次加载历史期间，依赖历史的筛选暂不可用。
+- 切换 Key 后，旧请求迟到的模型和账号权限会被忽略。刷新时保留仍可用的 Key，原 Key 已停用或移除时需要重新选择。历史读取失败会单独提示，刷新可重试。
 - 账号页支持按当前名称、邮箱、账号 ID、套餐、分组 ID、状态和最近结果筛选。CPS 账号事实接口只提供分组 ID。行内长 ID 缩写显示，悬停可见完整值。已删除账号仅保留历史。
 - 插件通过 `host.data.access.check` 检查 Key 的账号范围，通过 `host.models.list` 取可见模型，每题发出前复核。宿主在 `host.model.execute_stream` 中校验实际模型、分组、预算及账号可用性。分组筛选不会扩大授权。插件不读取原始令牌或 Key 明文，不修改账号、分组、优先级和 Key。
 - 每页显示 25 行。「全选匹配账号」跨页选择所有符合当前条件且可测试的账号。筛选后隐藏的选择不会提交。提交时固定本次账号列表，执行中改变筛选只影响查看。切换 Key 会清空选择。
@@ -63,7 +65,7 @@ CPS **3.70.0-rc.3** 使用 RPC v7。请选择专用兼容包 **v0.2.3-rc.3**（S
 
 ## 构建与验证
 
-[v0.2.3 验证记录](VALIDATION-v0.2.3.md) 覆盖 600 秒绘图期限和页面轮询。[v0.2.2 验证记录](VALIDATION-v0.2.2.md) 覆盖长事件流与历史兼容。[v0.2.0 验证记录](VALIDATION-v0.2.0.md) 包含 SDK 适配和原实例升级步骤。
+[v0.2.4 验证记录](VALIDATION-v0.2.4.md) 覆盖 Client Key 加载、授权切换和历史回填。[v0.2.3 验证记录](VALIDATION-v0.2.3.md) 覆盖 600 秒绘图期限和页面轮询。[v0.2.2 验证记录](VALIDATION-v0.2.2.md) 覆盖长事件流与历史兼容。[v0.2.0 验证记录](VALIDATION-v0.2.0.md) 包含 SDK 适配和原实例升级步骤。
 
 v0.1.8 的 macOS 安装包已在隔离的 CPS `3.33.0`、`3.62.0`、`3.62.1-rc.5` 上通过安装、启用和模拟上游测评。`3.62.0` 已验证在原实例从 `0.1.7` 切换到 `0.1.8` 后可读取原有历史。RC 版启动时需要确认兼容风险。
 

@@ -532,6 +532,7 @@ footer,
   border-color: var(--border);
 }
 .progress-panel,
+#history-status:not(:empty),
 #error:not(:empty) {
   min-width: 0;
   flex-wrap: wrap;
@@ -554,6 +555,7 @@ footer,
   padding: 0;
   clip-path: inset(50%);
 }
+#history-status.failed,
 #error:not(:empty) {
   color: var(--error);
   background: var(--danger-bg);

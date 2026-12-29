@@ -74,6 +74,8 @@ fn build(service: Arc<Service>) -> Result<ComposedPlugin, AuthorError> {
     let registration = ManagementRegistration {
         routes: [
             ("GET", "api/bootstrap"),
+            ("GET", "api/keys"),
+            ("GET", "api/accounts"),
             ("POST", "api/models"),
             ("GET", "api/history"),
             ("POST", "api/history"),
@@ -340,9 +342,14 @@ async fn dispatch(s: &Service, c: &TypedCall<ManagementRequest>) -> Result<Value
     }
     let h = &c.host;
     match (c.request.method.as_str(), c.request.path.as_str()) {
-        ("GET", "api/bootstrap") => Ok(
-            json!({"accounts":host::accounts_with_groups(h).await?,"keys":host::list(h,false).await?}),
-        ),
+        // Retain the combined response for clients with the previous page open.
+        ("GET", "api/bootstrap") => {
+            let (keys, accounts) =
+                tokio::try_join!(host::list(h, false), host::accounts_with_groups(h))?;
+            Ok(json!({"accounts":accounts,"keys":keys}))
+        }
+        ("GET", "api/keys") => Ok(json!({"keys":host::list(h,false).await?})),
+        ("GET", "api/accounts") => Ok(json!({"accounts":host::accounts_with_groups(h).await?})),
         ("POST", "api/models") => host::catalog(h, &input::<Key>(c)?.key_id).await,
         ("POST", "api/download") => s.downloads.prepare(c).await,
         ("GET", "api/history") => Ok(

@@ -11,7 +11,9 @@ const selected = new Set(),
   expandedRuns = new Set(),
   runCache = new Map()
 const activities = new Map()
-let historyQueue = Promise.resolve()
+let historyQueue = Promise.resolve(),
+  pendingHistory = null,
+  historyReady = false
 let apiActive = 0
 const apiWaiters = []
 const kindNames = {
@@ -26,6 +28,7 @@ const probeKinds = ['audio', 'top_p']
 let historyMode = false,
   page = 1,
   refreshing = false,
+  accountsReady = false,
   allowed = null,
   grouped = new Map()
 const pageSize = 25
@@ -102,7 +105,7 @@ function button(text, handler) {
 function accountState(a) {
   if (a.removed) return 'removed'
   if (!a.enabled) return 'disabled'
-  if (!allowed) return 'loading'
+  if (!accountsReady || !allowed) return 'loading'
   return allowed.has(a.id) ? 'enabled' : 'denied'
 }
 function selectable(a) {
@@ -201,7 +204,8 @@ async function models(keepModel = '') {
     }
     const body = await api('models', { key_id: key })
     if (sequence !== modelVersion) return
-    if (!Array.isArray(body.allowed_accounts)) throw Error('账号授权信息不完整，请刷新')
+    if (!Array.isArray(body.models) || !Array.isArray(body.allowed_accounts))
+      throw Error('模型或账号授权信息不完整，请刷新')
     allowed = new Set(body.allowed_accounts)
     for (const id of selected) if (!allowed.has(id)) selected.delete(id)
     options(
@@ -413,7 +417,10 @@ function syncSelection(visible = visibleAccounts()) {
   const activeIds = new Set(available.map((a) => a.id))
   document
     .querySelectorAll('.select-account,.test-account')
-    .forEach((el) => (el.disabled = blocked || !activeIds.has(el.dataset.account)))
+    .forEach((el) => {
+      el.disabled = blocked || !activeIds.has(el.dataset.account)
+      if (el.type === 'checkbox') el.checked = selected.has(el.dataset.account)
+    })
   document
     .querySelectorAll('.account')
     .forEach((row) => row.classList.toggle('is-selected', selected.has(row.dataset.account)))
@@ -765,6 +772,7 @@ async function openReport(run) {
 }
 function canResume(run) {
   return (
+    accountsReady &&
     run.key_id === $('key').value &&
     allowed?.has(run.account_id) &&
     accounts.some((a) => a.id === run.account_id && a.enabled) &&
@@ -847,6 +855,12 @@ function drawOverview(base) {
   for (const item of $('overview').children) {
     const key = item.dataset.filter,
       n = counts[key]
+    item.disabled = key !== 'all' && !historyReady
+    if (item.disabled) {
+      item.querySelector('b').textContent = '—'
+      item.querySelector('small').textContent = ''
+      continue
+    }
     item.querySelector('b').textContent = n
     item.querySelector('small').textContent =
       key === 'all'
@@ -900,15 +914,17 @@ function drawHistory(base) {
     return line
   })
   $('history-list').replaceChildren(...items)
-  if (!items.length) $('history-list').append(node('p', '没有匹配的历史记录', 'empty muted'))
+  if (!items.length && historyReady) $('history-list').append(node('p', '没有匹配的历史记录', 'empty muted'))
 }
 function drawAccounts() {
   thumbnails.disconnect()
   const base = baseAccounts(),
     kind = $('kind').value,
     allKinds = $('history-scope').value === 'all'
-  $('history-count').textContent =
-    '已保存 ' + runs.length + ' / 1200 轮 · 每账号每类型保留最近 20 轮 · 总空间 16 MiB'
+  $('history-count').textContent = historyReady
+    ? '已保存 ' + runs.length + ' / 1200 轮 · 每账号每类型保留最近 20 轮 · 总空间 16 MiB'
+    : ''
+  $('account-filter').disabled = !historyReady
   if (historyMode) {
     drawHistory(base)
     return
@@ -964,7 +980,7 @@ function drawAccounts() {
       recent.append(
         latest
           ? resultNode(latest, 'result recent-result')
-          : node('div', '暂无' + kindNames[kind] + '结果', 'result recent-result'),
+          : node('div', historyReady ? '暂无' + kindNames[kind] + '结果' : '—', 'result recent-result'),
       )
       if (latest) {
         const date = new Date(latest.created_at)
@@ -1028,13 +1044,13 @@ function drawAccounts() {
         '历史记录 · ' +
         (allKinds ? '全部测试' : kindNames[kind]) +
         ' · ' +
-        shown.length +
+        (historyReady || shown.length ? shown.length : '—') +
         ' 轮' +
         (!allKinds && accountRuns.length > shown.length ? '（全部 ' + accountRuns.length + ' 轮）' : '')
       const fill = () => {
         if (!records.childElementCount) {
           records.append(...shown.map(runDetails))
-          if (!shown.length)
+          if (!shown.length && historyReady)
             records.append(
               node('p', allKinds ? '该账号还没有历史记录' : '当前类型没有记录，可切换为全部测试', 'muted'),
             )
@@ -1053,7 +1069,7 @@ function drawAccounts() {
       return article
     }),
   )
-  if (!visible.length) $('accounts').append(node('p', '没有匹配的账号或历史记录', 'empty muted'))
+  if (!visible.length && accountsReady) $('accounts').append(node('p', '没有匹配的账号或历史记录', 'empty muted'))
   $('count').textContent = '匹配 ' + visible.length + ' / ' + allAccounts().length + ' 个'
   syncSelection(visible)
   paintActivity()
@@ -1080,14 +1096,32 @@ function filterOptions() {
   )
 }
 async function history() {
+  // A test can finish while earlier pages still contain the old occupant of its slot.
+  const updates = new Map(),
+    status = $('history-status')
+  pendingHistory = updates
+  status.classList.remove('failed')
+  status.textContent = '正在加载历史记录…'
   let cursor = 0,
     all = []
-  do {
-    const body = await api('history', { cursor })
-    all.push(...body.runs)
-    cursor = body.next
-  } while (cursor != null)
-  replaceHistory(all)
+  try {
+    do {
+      const body = await api('history', { cursor })
+      if (pendingHistory !== updates) return
+      all.push(...body.runs)
+      cursor = body.next
+    } while (cursor != null)
+    historyReady = true
+    replaceHistory([...updates.values(), ...all.filter((run) => !updates.has(run.slot))])
+    status.textContent = ''
+  } catch (e) {
+    if (pendingHistory !== updates) return
+    status.classList.add('failed')
+    status.textContent = '历史记录加载失败，结果可能不完整。请点击刷新重试。' + e.message
+    throw e
+  } finally {
+    if (pendingHistory === updates) pendingHistory = null
+  }
 }
 function replaceHistory(all) {
   runs = all.sort((a, b) => b.created_at - a.created_at)
@@ -1106,6 +1140,7 @@ function queueHistory() {
   return historyQueue
 }
 function mergeSummaries(summaries) {
+  for (const run of summaries) pendingHistory?.set(run.slot, run)
   const changed = new Set(summaries.map((r) => r.slot))
   replaceHistory([...summaries, ...runs.filter((r) => !changed.has(r.slot))])
 }
@@ -1444,41 +1479,64 @@ $('preview').addEventListener('close', () => {
 $('drawing').onerror = () => {
   $('preview-error').textContent = '画面无法显示，请关闭预览并展开回答原文'
 }
+async function loadKeys(key, model) {
+  const { keys } = await api('keys')
+  if (!Array.isArray(keys)) throw Error('Client Key 列表不完整，请刷新')
+  options($('key'), keys, keys.length ? '请选择 Client Key' : '没有已启用的 Client Key')
+  if (keys.some((k) => k.id === key)) $('key').value = key
+  else if (key) {
+    selected.clear()
+    error(Error('原 Client Key 已不可用，请重新选择 Key 和账号'))
+  } else if (keys.length && !initialized) $('key').value = keys[0].id
+  initialized = true
+  $('key').disabled = !keys.length
+  if (!accountsReady) $('progress').textContent = '正在加载账号…'
+  // Selection stays interactive while models and access checks are in flight.
+  // models() rejects stale results using modelVersion and starts with no grants.
+  void models(model)
+}
+async function loadAccounts() {
+  const data = await api('accounts')
+  if (!Array.isArray(data.accounts)) throw Error('账号列表不完整，请刷新')
+  accounts = data.accounts
+  const enabled = new Set(accounts.filter((a) => a.enabled).map((a) => a.id))
+  for (const id of selected) if (!enabled.has(id)) selected.delete(id)
+  accountsReady = true
+  filterOptions()
+  drawAccounts()
+}
 async function refresh() {
   if (busy || refreshing) return
+  const key = $('key').value,
+    model = $('model').value
   refreshing = true
+  accountsReady = false
+  allowed = null
+  modelVersion++
   $('progress-panel').classList.remove('idle')
   $('error').textContent = ''
   $('refresh').disabled = true
   $('key').disabled = true
-  $('progress').textContent = '正在加载账号与历史…'
+  options($('model'), [], '先选择 Client Key')
+  $('progress').textContent = '正在加载 Client Key 和账号…'
   syncSelection()
-  try {
-    const key = $('key').value,
-      model = $('model').value,
-      data = await api('bootstrap')
-    accounts = data.accounts
-    for (const id of selected) if (!accounts.some((a) => a.id === id && a.enabled)) selected.delete(id)
-    options($('key'), data.keys, '请选择 Client Key')
-    if (data.keys.some((k) => k.id === key)) $('key').value = key
-    else if (key) {
-      selected.clear()
-      error(Error('原 Client Key 已不可用，请重新选择 Key 和账号'))
-    } else if (data.keys.length && !initialized) $('key').value = data.keys[0].id
-    initialized = true
-    runCache.clear()
-    await Promise.all([models(model), history()])
-    $('progress').textContent = data.keys.length ? '选择账号后开始测试' : '没有已启用的 Client Key'
-    $('progress-panel').classList.toggle('idle', !!data.keys.length)
-  } catch (e) {
-    error(e)
+  runCache.clear()
+  const results = await Promise.allSettled([loadKeys(key, model), loadAccounts()])
+  refreshing = false
+  $('refresh').disabled = false
+  const failures = results.filter((r) => r.status === 'rejected')
+  if (failures.length) {
+    selected.clear()
+    if (results[0].status === 'rejected' && !key) options($('key'), [], 'Client Key 加载失败')
+    error(Error(failures.map((r) => r.reason.message).join(' · ')))
     $('progress').textContent = '加载失败，请重试'
-  } finally {
-    refreshing = false
-    $('refresh').disabled = false
-    $('key').disabled = false
-    syncSelection()
+  } else {
+    $('progress').textContent = $('key').disabled ? '没有已启用的 Client Key' : '选择账号后开始测试'
+    $('progress-panel').classList.toggle('idle', !$('key').disabled)
   }
+  syncSelection()
+  // History has its own loading/error status and must never block choosing a key or testing.
+  history().catch(() => {})
 }
 let initialized = false
 $('refresh').onclick = refresh

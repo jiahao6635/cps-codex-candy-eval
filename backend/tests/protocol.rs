@@ -30,6 +30,7 @@ struct Harness {
     io: Box<dyn Transport>,
     task: tokio::task::JoinHandle<()>,
     records: BTreeMap<String, (Value, u64)>,
+    callbacks: Vec<String>,
     accounts: Vec<Value>,
     requests: Vec<(Value, Value)>,
     answer: &'static str,
@@ -138,6 +139,7 @@ impl Harness {
             io,
             task,
             records: BTreeMap::new(),
+            callbacks: vec![],
             accounts: vec![account()],
             requests: vec![],
             answer: "答案为 21。",
@@ -299,6 +301,7 @@ impl Harness {
         }
     }
     fn callback(&mut self, method: &str, p: Value, body: Vec<u8>) -> (Value, Vec<u8>) {
+        self.callbacks.push(method.to_owned());
         match method {
             "host.data.accounts.list" => {
                 let query: Value = serde_json::from_slice(&body).unwrap();
@@ -340,10 +343,16 @@ impl Harness {
                     .unwrap();
                 (json!({}), serde_json::to_vec(account).unwrap())
             }
-            "host.keys.list" => (
-                json!({"keys":[{"id":"k","name":"Test key","enabled":true}],"next_cursor":null}),
-                vec![],
-            ),
+            "host.keys.list" => {
+                assert_eq!(p["limit"], 200);
+                let page = if p["cursor"].is_null() {
+                    json!({"keys":[{"id":"disabled","enabled":false}],"next_cursor":"next"})
+                } else {
+                    assert_eq!(p["cursor"], "next");
+                    json!({"keys":[{"id":"k","name":"Test key","enabled":true,"secret":"private"}],"next_cursor":null})
+                };
+                (page, vec![])
+            }
             "host.models.list" => {
                 assert_eq!(p["client_key_id"], "k");
                 (json!({"models":["test-model","gpt-6.3-astra"]}), vec![])
@@ -711,6 +720,27 @@ async fn invalid_websocket_is_request_failure_not_wrong_answer() {
     assert_eq!(h.requests.len(), 1);
     assert_eq!(h.stream_closes, 1);
     assert!(!h.stream_open);
+}
+
+#[tokio::test]
+async fn key_picker_reads_only_enabled_key_metadata() {
+    let mut h = Harness::new(WireMode::Json).await;
+    let (status, body) = h.api("api/keys", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, json!({"keys":[{"id":"k","name":"Test key"}]}));
+    assert_eq!(h.callbacks, ["host.keys.list", "host.keys.list"]);
+
+    h.callbacks.clear();
+    h.accounts[0]["material"] = json!({"access_token":"must-not-be-returned"});
+    let (status, body) = h.api("api/accounts", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["accounts"][0]["group_ids"], json!(["g1", "g2"]));
+    assert!(!body.to_string().contains("must-not-be-returned"));
+    assert!(h.callbacks.iter().all(|method| matches!(
+        method.as_str(),
+        "host.auth.list" | "host.data.accounts.list"
+    )));
+    assert!(h.requests.is_empty());
 }
 
 #[tokio::test]

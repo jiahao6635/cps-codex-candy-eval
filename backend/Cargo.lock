@@ -16,7 +16,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cps-codex-candy-eval"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "futures-util",
  "gateway-plugin-sdk 0.1.0 (git+https://github.com/zyycn/codex-proxy-rs.git?rev=b55c84cc09514687134e5ab42fb395e0614f6346)",

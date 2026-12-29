@@ -39,11 +39,11 @@ pub async fn list(host: &HostClient, accounts: bool) -> Result<Vec<Value>, Plugi
             auth(
                 host,
                 "host.auth.list",
-                json!({"provider_id":"openai","cursor":cursor,"limit":100}),
+                json!({"provider_id":"openai","cursor":cursor,"limit":200}),
             )
             .await?
         } else {
-            meta(host, "host.keys.list", json!({"cursor":cursor,"limit":100})).await?
+            meta(host, "host.keys.list", json!({"cursor":cursor,"limit":200})).await?
         };
         let items = page[if accounts { "accounts" } else { "keys" }]
             .as_array()
@@ -64,7 +64,16 @@ pub async fn list(host: &HostClient, accounts: bool) -> Result<Vec<Value>, Plugi
 // The runtime projection has subscriptions, while the facts projection has groups.
 // Each has its own cursor. Never infer key authorization from group membership.
 pub async fn accounts_with_groups(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
-    let mut accounts = list(host, true).await?;
+    let (mut accounts, mut groups) = tokio::try_join!(list(host, true), account_groups(host))?;
+    for a in &mut accounts {
+        let ids = a["id"].as_str().and_then(|id| groups.remove(id));
+        a["group_ids"] = json!(ids);
+    }
+    Ok(accounts)
+}
+async fn account_groups(
+    host: &HostClient,
+) -> Result<std::collections::HashMap<String, Vec<String>>, PluginFault> {
     let mut groups = std::collections::HashMap::new();
     let mut seen = std::collections::HashSet::new();
     let mut cursor = None;
@@ -85,11 +94,7 @@ pub async fn accounts_with_groups(host: &HostClient) -> Result<Vec<Value>, Plugi
         }
         cursor = Some(next);
     }
-    for a in &mut accounts {
-        let ids = a["id"].as_str().and_then(|id| groups.remove(id));
-        a["group_ids"] = json!(ids);
-    }
-    Ok(accounts)
+    Ok(groups)
 }
 pub async fn allowed_accounts(
     host: &HostClient,
@@ -120,9 +125,8 @@ pub async fn allowed_accounts(
     Ok(allowed)
 }
 pub async fn catalog(host: &HostClient, key: &str) -> Result<Value, PluginFault> {
-    let mut catalog = models(host, key).await?;
-    let ids = list(host, true)
-        .await?
+    let (mut catalog, accounts) = tokio::try_join!(models(host, key), list(host, true))?;
+    let ids = accounts
         .into_iter()
         .filter(|a| a["enabled"] == true)
         .filter_map(|a| a["id"].as_str().map(str::to_owned))
